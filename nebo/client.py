@@ -66,32 +66,12 @@ def _default_port_serves(key: str) -> bool:
 
 
 def find_daemon(workspace: str) -> tuple[str, Any]:
-    """``(workspace, live registry entry or None)`` for what the user named.
+    """``(workspace, live registry entry or None)`` for what the user named —
+    a ``.nebo`` directory or the project directory holding one. See
+    `nebo.server.workspace.served_workspace`."""
+    from nebo.server.workspace import served_workspace
 
-    A workspace is a ``.nebo`` directory, but ``--workspace ~/proj`` is the
-    natural thing to type. So when nothing serves the path as given and it
-    isn't itself a ``.nebo``, ``<path>/.nebo`` is tried too — and is the
-    workspace reported back, so errors name the real one. An exact match
-    always wins: ``nebo serve --logdir /data/runs`` makes ``/data/runs`` the
-    workspace whatever it contains.
-    """
-    from pathlib import Path
-
-    from nebo.core import registry
-    from nebo.server.workspace import (
-        is_remote_uri,
-        normalize_workspace,
-        workspace_key,
-    )
-
-    entry = registry.lookup(workspace_key(workspace))
-    if entry is not None or is_remote_uri(workspace):
-        return workspace, entry
-    path = Path(workspace)
-    if path.name != ".nebo" and (path / ".nebo").is_dir():
-        nested = normalize_workspace(path / ".nebo")
-        return nested, registry.lookup(workspace_key(nested))
-    return workspace, None
+    return served_workspace(workspace)
 
 
 def _workspace_url(workspace: str) -> str:

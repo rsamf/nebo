@@ -26,12 +26,6 @@ from typing import Any, Optional
 
 import msgpack
 
-from nebo.core.unixhttp import (
-    UnixHTTPConnection,
-    is_unix_url,
-    parse_unix_url,
-    urlopen as _urlopen,
-)
 
 
 logger = logging.getLogger(__name__)
@@ -78,7 +72,7 @@ class NotADaemonError(RuntimeError):
     Port 7861 used to be *the* daemon. It is now the gateway that routes
     browsers to each project's daemon and serves no API of its own, so an
     SDK or CLI call aimed at it can never work. Raised at `nb.init()` and by
-    CLI/MCP calls, with the address that would.
+    CLI/MCP calls, with what to do instead.
     """
 
 
@@ -102,19 +96,27 @@ def _running_projects(reply: dict) -> str:
     return ", ".join(names) if names else "none"
 
 
+# A local project needs no network address at all: the SDK writes files and
+# the project's daemon watches them. Network mode is for a daemon reachable
+# by URL — elsewhere, or locally on a port of its own.
+_INSTEAD_OF_THE_GATEWAY = (
+    "Log to a file instead — the default: nb.init() writes .nebo files that "
+    "the project's daemon picks up live. To push events over the network, "
+    "start a daemon on its own port with `nebo serve --port N --remote` and "
+    'use nb.init(uri="localhost:N").'
+)
+
+
 def _gateway_message(base_url: str, reply: dict) -> str:
     if reply.get("error") == "unknown_project":
         return (
             f"{base_url} goes through the nebo gateway, which has no running "
-            f"project by that name (running: {_running_projects(reply)}). Start "
-            "that project's daemon with `nebo serve --remote`, or address it by "
-            'workspace instead: nb.init(uri="daemon://").'
+            f"project by that name (running: {_running_projects(reply)}). "
+            + _INSTEAD_OF_THE_GATEWAY
         )
     return (
         f"{base_url} is the nebo gateway, not a daemon — it only routes "
-        "browsers to each project's daemon. To log to this project's daemon "
-        'use nb.init(uri="daemon://") (start it with `nebo serve --remote`), '
-        "or log to a file instead: nb.init('.nebo/')."
+        "browsers to each project's daemon. " + _INSTEAD_OF_THE_GATEWAY
     )
 
 
@@ -196,20 +198,11 @@ class NetworkTransport:
         # fast. Use the longer timeout whenever a token is in play, since
         # that's the remote-target signal.
         self._conn_timeout = 30.0 if api_token else 5.0
-        # A socket-mode daemon's address is unix://<encoded socket path>;
-        # urlsplit would lowercase that path, so it is parsed separately.
-        self._conn_socket: Optional[str] = None
-        if is_unix_url(self._base_url):
-            self._conn_socket, self._conn_prefix = parse_unix_url(self._base_url)
-            self._conn_scheme = "unix"
-            self._conn_host = "localhost"
-            self._conn_port = None
-        else:
-            parts = urllib.parse.urlsplit(self._base_url)
-            self._conn_scheme = parts.scheme or "http"
-            self._conn_host = parts.hostname or "localhost"
-            self._conn_port = parts.port
-            self._conn_prefix = parts.path.rstrip("/")
+        parts = urllib.parse.urlsplit(self._base_url)
+        self._conn_scheme = parts.scheme or "http"
+        self._conn_host = parts.hostname or "localhost"
+        self._conn_port = parts.port
+        self._conn_prefix = parts.path.rstrip("/")
         # Backpressure: approximate bytes across queue + buffer + fallback.
         # Over budget, incoming non-structural events are dropped (progress
         # first, at 90%) instead of growing RSS without bound while the
@@ -273,7 +266,7 @@ class NetworkTransport:
         req = urllib.request.Request(url, data=b"", method="POST")
         req.add_header("Content-Type", "application/json")
         try:
-            with _urlopen(req, timeout=timeout) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return resp.status == 200
         except Exception:
             return False
@@ -288,7 +281,7 @@ class NetworkTransport:
             req = urllib.request.Request(f"{self._base_url}/health", method="GET")
             for k, v in self._auth_headers().items():
                 req.add_header(k, v)
-            with _urlopen(req, timeout=2.0) as resp:
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
                 if resp.status == 200:
                     try:
                         body = json.loads(resp.read().decode("utf-8"))
@@ -602,9 +595,6 @@ class NetworkTransport:
     def _connection(self) -> http.client.HTTPConnection:
         """This thread's persistent keep-alive connection."""
         conn = getattr(self._conn_local, "conn", None)
-        if conn is None and self._conn_socket is not None:
-            conn = UnixHTTPConnection(self._conn_socket, timeout=self._conn_timeout)
-            self._conn_local.conn = conn
         if conn is None:
             conn_cls = (
                 http.client.HTTPSConnection
@@ -788,7 +778,7 @@ class NetworkTransport:
         try:
             url = f"{self._base_url}{path}"
             req = urllib.request.Request(url, method="GET")
-            with _urlopen(req, timeout=5.0) as resp:
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
                 if resp.status == 200:
                     return json.loads(resp.read().decode("utf-8"))
         except Exception:

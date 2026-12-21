@@ -50,7 +50,7 @@ In **file mode** (default — SDK writes .nebo files directly):
 
 In **network mode** (SDK pushes events to a running daemon):
 
-    nebo: connected to unix://%2Fhome%2Fme%2F.nebo%2Fdaemons%2F1a2b….sock
+    nebo: connected to https://my-space.hf.space
     run_id=abc123def456
 
 Either way, extract the 12-char hex id from the `run_id=...` line. If the user

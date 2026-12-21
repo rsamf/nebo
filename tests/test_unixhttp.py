@@ -90,7 +90,7 @@ def test_non_unix_scheme_delegates(monkeypatch):
 
 
 def test_connection_class_speaks_http_directly():
-    """The SDK transport drives http.client itself, with keep-alive."""
+    """Usable without urllib, by a caller that manages keep-alive itself."""
     with unix_http_server() as (sock, seen):
         conn = UnixHTTPConnection(sock, timeout=5)
         for i in range(2):

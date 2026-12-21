@@ -311,15 +311,14 @@ Initialization
         * ``None`` or a path-like string (default: ``".nebo/"``) — **file
           mode**. The SDK writes ``<uri>/<timestamp>_<run_id>.nebo``
           directly via ``FileTransport``. No daemon required.
-        * An HTTP URL (``"http://localhost:7861"``, ``"https://my-space.hf.space"``)
+        * An HTTP URL (``"https://my-space.hf.space"``, ``"http://localhost:7862"``)
           or bare ``"host:port"`` — **network mode**. Events are POSTed
           to the daemon via ``NetworkTransport``.
-        * ``"daemon://"`` or ``"daemon:///path/to/.nebo"`` — **network
-          mode, addressed by workspace**: the daemon currently serving
-          that workspace (bare ``daemon://`` = the workspace owning the
-          current directory). This is how to reach a daemon that listens
-          on a Unix socket and so has no port. ``"unix://<encoded socket
-          path>"`` names a socket directly.
+
+        A local project needs no network address: file mode's ``.nebo``
+        files are picked up live by the project's daemon. For network
+        mode against a local daemon, start it on its own port
+        (``nebo serve --port N --remote``).
 
         Overridable via the ``NEBO_URI`` environment variable.
 
@@ -330,8 +329,9 @@ Initialization
     :param webhook_url: Slack-compatible webhook URL for ``nb.alert()``.
     :param webhook_min_level: Minimum ``AlertLevel`` that fires the webhook.
     :raises nb.NotADaemonError: In network mode, if the address is the nebo
-        gateway (port 7861 by default) rather than a daemon. Use
-        ``uri="daemon://"`` to reach the project's daemon.
+        gateway (port 7861 by default) rather than a daemon. Log to a
+        file instead (the default), or point at a daemon started with
+        ``nebo serve --port``.
     :raises nb.DaemonLocalOnlyError: In network mode, if the daemon is
         running local-only (plain ``nebo serve``) and so refuses network
         runs — restart it with ``--remote`` or ``--remote-ephemeral``. Raised

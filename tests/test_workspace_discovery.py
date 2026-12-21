@@ -147,3 +147,43 @@ def test_project_name_empty_slug_falls_back():
 def test_project_name_is_capped():
     name = project_name("/x/" + "a" * 80 + "/.nebo", "cccc000000000000")
     assert name == "a" * 32 + "-cccc"
+
+
+def test_resolve_expands_tilde_in_what_the_user_typed(tmp_path, monkeypatch):
+    """`--workspace=~/proj/.nebo` and NEBO_WORKSPACE in an MCP config never
+    pass through a shell, so nothing else would expand the tilde — and
+    Path("~/x").resolve() quietly means <cwd>/~/x."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    expected = normalize_workspace(tmp_path / "proj" / ".nebo")
+    assert resolve_workspace("~/proj/.nebo") == expected
+    monkeypatch.setenv("NEBO_WORKSPACE", "~/proj/.nebo")
+    assert resolve_workspace() == expected
+
+
+def test_resolve_leaves_remote_uris_alone(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert resolve_workspace("hf://buckets/acme/~runs") == "hf://buckets/acme/~runs"
+
+
+def test_served_workspace_prefers_exact_then_nested(tmp_path):
+    import os
+
+    from nebo.core.registry import Entry, Registration
+    from nebo.server.workspace import served_workspace
+
+    proj = _project(tmp_path, "proj")
+    ws = normalize_workspace(proj / ".nebo")
+    # Nothing running: a project dir still reports its real workspace.
+    assert served_workspace(str(proj)) == (ws, None)
+    assert served_workspace(ws) == (ws, None)
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert served_workspace(str(plain)) == (str(plain), None)
+    reg = Registration.acquire(Entry(
+        key=workspace_key(ws), name="p", workspace=ws, pid=os.getpid(), port=9001,
+    ))
+    try:
+        found_ws, entry = served_workspace(str(proj))
+        assert found_ws == ws and entry.port == 9001
+    finally:
+        reg.release()

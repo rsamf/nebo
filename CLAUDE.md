@@ -225,13 +225,18 @@ key, three consumers (cache db, registry, discovery). Don't invent a second.
   `/health` carries `workspace_key` and `project` for exactly this (and
   `workspace`, the path/URI, only when no API token is configured — the
   endpoint is ungated).
-- **Addresses are URLs.** A socket daemon is `unix://<percent-encoded path>`
-  (`nebo/core/unixhttp.py`: `urlopen` is a drop-in that delegates every other
-  scheme to `urllib.request.urlopen`; `UnixHTTPConnection` is the keep-alive
-  `http.client` flavor the SDK transport uses). Parse the netloc by hand —
-  `urlsplit().hostname` lowercases the path. SDK spellings: `unix://…`, and
-  `daemon://` / `daemon:///path/.nebo`, resolved once at init
-  (`uri.py:resolve_daemon_uri`).
+- **Addresses are URLs — on the CLI/MCP side.** A socket daemon is
+  `unix://<percent-encoded path>` (`nebo/core/unixhttp.py`: `urlopen` is a
+  drop-in that delegates every other scheme to `urllib.request.urlopen`).
+  Parse the netloc by hand — `urlsplit().hostname` lowercases the path.
+- **The SDK does not dial daemon sockets.** A local project is logged by
+  writing files that its daemon watches — no address involved — and network
+  mode is for a daemon reachable by URL: remote, or local in direct mode
+  (`nebo serve --port N --remote`, `uri="localhost:N"`). A `daemon://`
+  scheme and a `unix://` transport existed briefly on this branch and were
+  removed as redundant with file mode; `nb.init(uri="unix://…")` raises
+  rather than creating a directory named `unix:`. Don't add an SDK-side
+  registry lookup back without a use file mode can't serve.
 - **The MCP bridge resolves per call** (`server_url=None` end to end), so it
   survives daemon restarts; `nebo mcp` pins `NEBO_WORKSPACE` in the printed
   config because MCP clients choose the bridge's cwd.
@@ -268,15 +273,21 @@ key, three consumers (cache db, registry, discovery). Don't invent a second.
   itself produces carries `"nebo_gateway": true`. `gateway_reply()`
   (`nebo/core/client.py`) is the one detector: `NetworkTransport.connect()`
   treats it as fatal and `nb.init()` raises `nb.NotADaemonError` (pointing at
-  `daemon://`) instead of "could not reach… / connected run"; `nebo/client.py:
+  file mode, or a daemon with its own port) instead of "could not reach… /
+  connected run"; `nebo/client.py:
   _open` — the single choke point for CLI/MCP requests — raises the same
   error instead of "daemon returned HTTP 404" + raw JSON. Outside a project
   the default address *is* the gateway, so this is the common case. Keep the
   marker on any new gateway reply. `_open` re-wraps other `HTTPError`s
   because reading the body to look for the marker consumes it.
-- **`--workspace` takes a project directory too** (`client.find_daemon`):
-  if nothing serves the path as given and it isn't a `.nebo`, `<path>/.nebo`
-  is tried and is the workspace named in errors. An exact match always wins.
+- **A user-typed workspace may be the project directory, and may start with
+  `~`** — the same for `--workspace` and `NEBO_WORKSPACE`, because both go
+  through `workspace.py`: `expand_workspace` (tilde;
+  these values often never see a shell, e.g. an MCP config's env block) and
+  `served_workspace` (if nothing serves the path as given and it isn't a
+  `.nebo`, `<path>/.nebo` is tried and is the workspace named in errors; an
+  exact match always wins). `normalize_workspace` itself does **not** expand
+  `~` — it stays a pure identity function.
 - **`nebo serve -d` logs to `<daemons dir>/<key>.log`** (truncated per
   start); a failed start prints the daemon's own error line and the log path.
 - **`nebo --help` is grouped** by `_COMMAND_GROUPS` in `cli.py`; a registered

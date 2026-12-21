@@ -2,8 +2,9 @@
 
 A socket-mode daemon listens on ``~/.nebo/daemons/<key>.sock`` instead of a
 TCP port. Its address is written as a URL so it can travel through every
-place a daemon URL already does (``--url``, ``NEBO_CLI_URL``, the SDK's
-``uri=``):
+place a daemon URL already does on the CLI/MCP side (``--url``,
+``NEBO_CLI_URL``). The SDK is not a consumer: it reaches a local daemon by
+writing files, and ``nb.init(uri="unix://…")`` is rejected.
 
     unix://<percent-encoded absolute socket path>[/path-prefix]
 
@@ -12,8 +13,8 @@ Two entry points, matching the two ways nebo already speaks HTTP:
 - :func:`urlopen` — a drop-in for ``urllib.request.urlopen`` that also
   understands ``unix://``. Every other scheme is handed to the real
   ``urllib.request.urlopen`` untouched.
-- :class:`UnixHTTPConnection` — an ``http.client`` connection for callers
-  that manage keep-alive themselves (the SDK's network transport).
+- :class:`UnixHTTPConnection` — the ``http.client`` connection underneath
+  it, usable directly by a caller that manages keep-alive itself.
 """
 
 from __future__ import annotations

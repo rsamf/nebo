@@ -50,7 +50,8 @@ never falls back to whatever happens to be listening on port 7861.
 .. option:: --workspace <dir-or-uri>
 
     The workspace whose daemon to use — a ``.nebo`` directory (the
-    project directory containing it works too) or an ``hf://`` URI.
+    project directory containing it works too; ``~`` is expanded) or an
+    ``hf://`` URI.
     Default: ``NEBO_WORKSPACE`` env, else the nearest ``.nebo/`` at or
     above the current directory.
 

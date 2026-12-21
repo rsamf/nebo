@@ -585,17 +585,19 @@ locally:
 .. code-block:: python
 
     import nebo as nb
-    nb.init(uri="daemon://")          # this project's daemon (see below)
-    # or
-    nb.init(uri="localhost:7861")     # a daemon started with --port 7861
-    # or
     nb.init(uri="https://my-space.hf.space", api_token="nb_...")
+    # or
+    nb.init(uri="localhost:7862")     # a daemon started with --port 7862
 
-A local daemon normally listens on a Unix socket rather than a port, so
-``daemon://`` addresses it by workspace: the daemon serving the nearest
-``.nebo/`` at or above the current directory (``daemon:///path/to/.nebo``
-names one explicitly). The daemon must accept network runs — start it
-with ``nebo serve --remote`` or ``--remote-ephemeral``.
+Network mode is for a daemon you reach by URL — typically one on another
+machine. **You don't need it to see a local project's runs**: file mode
+(the default) writes ``.nebo`` files that the project's daemon picks up
+live. To push events to a daemon on the same machine anyway — for
+example one that keeps nothing on disk — give it a port of its own:
+``nebo serve --port 7862 --remote-ephemeral``.
+
+Port 7861 is normally the gateway, not a daemon; ``nb.init()`` raises
+``nb.NotADaemonError`` if pointed at it.
 
 
 Persistent .nebo Files

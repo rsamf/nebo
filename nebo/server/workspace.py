@@ -288,12 +288,48 @@ def find_workspace(start: Optional[Path | str] = None) -> Optional[str]:
     return None
 
 
+def expand_workspace(value: str) -> str:
+    """A workspace as a person typed it: ``~`` expanded.
+
+    For user-facing entry points only (``--workspace``, ``NEBO_WORKSPACE``).
+    Those often never pass through a shell — an MCP config's env block,
+    ``--workspace=~/proj`` — and ``Path("~/x").resolve()`` silently
+    means ``<cwd>/~/x``. Deliberately not part of `normalize_workspace`,
+    which stays a pure identity function over already-resolved strings.
+    """
+    return value if is_remote_uri(value) else os.path.expanduser(value)
+
+
 def resolve_workspace(explicit: Optional[str] = None) -> Optional[str]:
     """Which workspace a CLI/MCP call is about: explicit → env → cwd."""
     value = explicit or os.environ.get("NEBO_WORKSPACE")
     if value:
-        return normalize_workspace(value)
+        return normalize_workspace(expand_workspace(value))
     return find_workspace()
+
+
+def served_workspace(workspace: str) -> tuple[str, Optional[Any]]:
+    """``(workspace, live registry entry or None)`` for what the user named.
+
+    A workspace is a ``.nebo`` directory, but the project directory holding
+    it is the natural thing to type. So when nothing serves the path as given
+    and it isn't itself a ``.nebo``, ``<path>/.nebo`` is tried too — and is
+    the workspace reported back, so errors name the real one. An exact match
+    always wins: ``nebo serve --logdir /data/runs`` makes ``/data/runs`` the
+    workspace whatever it contains.
+
+    Used by the CLI/MCP client for ``--workspace`` and ``NEBO_WORKSPACE``.
+    """
+    from nebo.core import registry
+
+    entry = registry.lookup(workspace_key(workspace))
+    if entry is not None or is_remote_uri(workspace):
+        return workspace, entry
+    path = Path(workspace)
+    if path.name != ".nebo" and (path / ".nebo").is_dir():
+        nested = normalize_workspace(path / ".nebo")
+        return nested, registry.lookup(workspace_key(nested))
+    return workspace, None
 
 
 _PROJECT_SLUG_MAX = 32
