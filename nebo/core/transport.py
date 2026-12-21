@@ -67,6 +67,10 @@ class FileTransport:
     ) -> None:
         self._logdir = Path(logdir)
         self._logdir.mkdir(parents=True, exist_ok=True)
+        # Pinned now: the default uri is relative (".nebo/"), and a process
+        # that later changes directory — a notebook — would otherwise make
+        # "which workspace is this run in?" resolve somewhere else.
+        self._logdir_abs = self._logdir.resolve()
         ts = time.strftime("%Y-%m-%d_%H%M%S")
         self._filepath = self._logdir / f"{ts}_{run_id}.nebo"
         self._stream = self._filepath.open("wb")
@@ -101,6 +105,12 @@ class FileTransport:
     @property
     def filepath(self) -> Path:
         return self._filepath
+
+    @property
+    def logdir(self) -> Path:
+        """The directory this run is written to, absolute as of when the run
+        opened — i.e. the workspace a daemon must be serving to show it."""
+        return self._logdir_abs
 
     def _run(self) -> None:
         """Background thread: drain the queue per tick, coalesce, write.

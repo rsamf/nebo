@@ -192,7 +192,6 @@ class SessionState:
         # the action-modality twin of _metric_cursors' line/scatter branch.
         self._action_cursors: dict[str, dict[str, int]] = {}
         self.workflow_description: Optional[str] = None
-        self.port: int = 7861
         self.server_process: Any = None
         self._transport: Any = None  # Transport instance (file or network)
         self._mode: str = "file"  # "file" or "network"

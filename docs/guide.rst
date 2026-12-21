@@ -805,6 +805,12 @@ inferred from which kwargs you pass — there is no ``view=``
 discriminator. Pick at most one of ``metric`` / ``image`` / ``audio``
 / ``text`` / ``dag``; pass nothing for the full run dashboard.
 
+``nb.show()`` finds the UI by itself. In file mode (the default) it
+embeds whichever daemon is serving the directory your run is written
+to — so start one with ``nebo serve`` in the project. In network mode it
+embeds the daemon you are logging to. If nothing is serving the run, it
+renders a one-line hint saying what to start instead of an empty frame.
+
 .. code-block:: python
 
     import nebo as nb

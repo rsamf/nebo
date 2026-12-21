@@ -300,8 +300,15 @@ key, three consumers (cache db, registry, discovery). Don't invent a second.
   the daemon SIGTERMs itself. Off by default.
 - **CLI**: `nebo serve` on an already-served workspace reports it and exits 0;
   `nebo stop [--workspace|--all]` kills only a pid from a registry entry whose
-  lock is held; `nebo projects`; `nebo gateway [stop]`. Known gap: `nb.show()`
-  in notebooks still builds `http://localhost:7861/?run=…`.
+  lock is held; `nebo projects`; `nebo gateway [stop]`.
+- **`nb.show()` resolves its iframe URL per call** (`notebook.py:_ui_base`):
+  network mode → the transport's base URL; file mode → the registry entry
+  for the run's directory (`Entry.ui_url`: the gateway's `/p/<project>/` for
+  a socket daemon, its own port in direct mode). It never starts a daemon or
+  gateway — with nothing serving, it returns a hint naming what to start. The
+  run's directory comes from `FileTransport.logdir`, pinned absolute when the
+  run opens, because the default uri is relative and notebooks `chdir`.
+  There is no `SessionState.port`.
 
 ### Daemon SQLite cache & RAM eviction
 
