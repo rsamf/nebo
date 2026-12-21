@@ -19,22 +19,35 @@ from typing import Any, Optional
 from nebo import client as _client
 
 
-_DEFAULT_URL = "http://localhost:7861"
+# No fixed address: `None` lets nebo.client resolve the daemon on every call
+# (NEBO_WORKSPACE / cwd → registry), so a bridge that outlives a daemon
+# restart, or was started before the daemon, still finds it.
+_DEFAULT_URL: Optional[str] = None
 
 
-def _daemon_unreachable(server_url: str, exc: Exception) -> dict[str, Any]:
+def _daemon_unreachable(server_url: Optional[str], exc: Exception) -> dict[str, Any]:
     """Uniform error envelope for observation tools when the daemon
     can't be reached. The SDK lives in a different process than the
     MCP bridge, so there is no in-process fallback to read."""
+    if isinstance(exc, _client.NoDaemonError):
+        error = str(exc)
+    else:
+        where = server_url
+        if where is None:
+            try:
+                where = _client._resolve_url()
+            except Exception:
+                where = "the resolved address"
+        error = f"daemon unreachable at {where}: {exc}"
     return {
-        "error": f"daemon unreachable at {server_url}: {exc}",
-        "hint": "Start the daemon with `nebo serve` (default port 7861).",
+        "error": error,
+        "hint": "Start the daemon with `nebo serve` in the project directory.",
     }
 
 
 # ─── Observation Tools ───────────────────────────────────────────────────────
 
-async def get_graph(run_id: Optional[str] = None, server_url: str = _DEFAULT_URL) -> dict[str, Any]:
+async def get_graph(run_id: Optional[str] = None, server_url: Optional[str] = _DEFAULT_URL) -> dict[str, Any]:
     """Get the full DAG structure with nodes, edges, and execution status."""
     try:
         return _client.get_graph(run_id=run_id, url=server_url)
@@ -42,7 +55,7 @@ async def get_graph(run_id: Optional[str] = None, server_url: str = _DEFAULT_URL
         return _daemon_unreachable(server_url, e)
 
 
-async def get_loggable_status(loggable_id: str, run_id: Optional[str] = None, server_url: str = _DEFAULT_URL) -> dict[str, Any]:
+async def get_loggable_status(loggable_id: str, run_id: Optional[str] = None, server_url: Optional[str] = _DEFAULT_URL) -> dict[str, Any]:
     """Get detailed status for a specific loggable (node or global)."""
     try:
         return _client.get_loggable_status(loggable_id, run_id=run_id, url=server_url)
@@ -50,7 +63,7 @@ async def get_loggable_status(loggable_id: str, run_id: Optional[str] = None, se
         return _daemon_unreachable(server_url, e)
 
 
-async def list_images(run_id: str, server_url: str = _DEFAULT_URL) -> dict[str, Any]:
+async def list_images(run_id: str, server_url: Optional[str] = _DEFAULT_URL) -> dict[str, Any]:
     """List a run's images with their content-addressed media ids."""
     try:
         return _client.list_images(run_id, url=server_url)
@@ -62,7 +75,7 @@ async def list_actions(
     run_id: str,
     loggable_id: Optional[str] = None,
     name: Optional[str] = None,
-    server_url: str = _DEFAULT_URL,
+    server_url: Optional[str] = _DEFAULT_URL,
 ) -> dict[str, Any]:
     """Summarize a run's 3D scenes and the body models they reference.
 
@@ -111,7 +124,7 @@ async def list_actions(
     }
 
 
-async def get_image(run_id: str, media_id: str, server_url: str = _DEFAULT_URL) -> dict[str, Any]:
+async def get_image(run_id: str, media_id: str, server_url: Optional[str] = _DEFAULT_URL) -> dict[str, Any]:
     """Fetch one image as an MCP image content block.
 
     Returns `{"_mcp_content": [image block]}` — the stdio bridge emits
@@ -144,7 +157,7 @@ async def get_text(
     loggable_id: Optional[str] = None,
     run_id: Optional[str] = None,
     limit: int = 100,
-    server_url: str = _DEFAULT_URL,
+    server_url: Optional[str] = _DEFAULT_URL,
 ) -> dict[str, Any]:
     """Get recent text entries, optionally filtered by loggable and run."""
     try:
@@ -158,7 +171,7 @@ async def get_metrics(
     name: Optional[str] = None,
     tag: Optional[str] = None,
     step: Optional[int] = None,
-    server_url: str = _DEFAULT_URL,
+    server_url: Optional[str] = _DEFAULT_URL,
 ) -> dict[str, Any]:
     """Get metric time series data for a loggable."""
     try:
@@ -175,7 +188,7 @@ async def get_metrics(
     return {"loggable_id": loggable_id, "metrics": metrics}
 
 
-async def get_description(server_url: str = _DEFAULT_URL) -> dict[str, Any]:
+async def get_description(server_url: Optional[str] = _DEFAULT_URL) -> dict[str, Any]:
     """Get workflow description and all node docstrings."""
     try:
         return _client.get_description(url=server_url)
@@ -186,7 +199,7 @@ async def get_description(server_url: str = _DEFAULT_URL) -> dict[str, Any]:
 
 # ─── Action Tools ────────────────────────────────────────────────────────────
 
-async def get_run_status(run_id: str, server_url: str = _DEFAULT_URL) -> dict[str, Any]:
+async def get_run_status(run_id: str, server_url: Optional[str] = _DEFAULT_URL) -> dict[str, Any]:
     """Get the status of a specific run."""
     try:
         return _client.get_run_status(run_id, url=server_url)
@@ -194,7 +207,7 @@ async def get_run_status(run_id: str, server_url: str = _DEFAULT_URL) -> dict[st
         return {"error": f"Run '{run_id}' not found: {e}"}
 
 
-async def get_run_history(server_url: str = _DEFAULT_URL) -> dict[str, Any]:
+async def get_run_history(server_url: Optional[str] = _DEFAULT_URL) -> dict[str, Any]:
     """Get a list of all runs with outcomes, timestamps, and error counts."""
     try:
         return _client.get_run_history(url=server_url)
@@ -206,7 +219,7 @@ async def wait_for_alert(
     run_id: str,
     timeout: float = 300.0,
     min_level: int = 20,
-    server_url: str = _DEFAULT_URL,
+    server_url: Optional[str] = _DEFAULT_URL,
 ) -> dict[str, Any]:
     """Block until an alert at or above min_level fires, or timeout.
 
@@ -222,7 +235,7 @@ async def wait_for_alert(
         return _daemon_unreachable(server_url, e)
 
 
-async def load_file(filepath: str, server_url: str = _DEFAULT_URL) -> dict[str, Any]:
+async def load_file(filepath: str, server_url: Optional[str] = _DEFAULT_URL) -> dict[str, Any]:
     """Load a .nebo file into the daemon."""
     try:
         return _client.load_file(filepath, url=server_url)
@@ -233,7 +246,7 @@ async def load_file(filepath: str, server_url: str = _DEFAULT_URL) -> dict[str, 
 # ─── Alert Rules ─────────────────────────────────────────────────────────────
 
 
-async def list_alerts(run_id: Optional[str] = None, server_url: str = _DEFAULT_URL) -> dict[str, Any]:
+async def list_alerts(run_id: Optional[str] = None, server_url: Optional[str] = _DEFAULT_URL) -> dict[str, Any]:
     """List alert rules (triggered_by=cli) and code-fired alerts (triggered_by=code)."""
     try:
         return _client.list_alerts(run_id=run_id, url=server_url)
@@ -248,7 +261,7 @@ async def set_alert(
     level: int = 20,
     loggable_id: Optional[str] = None,
     run_id: Optional[str] = None,
-    server_url: str = _DEFAULT_URL,
+    server_url: Optional[str] = _DEFAULT_URL,
 ) -> dict[str, Any]:
     """Create an alert rule that fires when a metric satisfies a condition.
 
@@ -273,7 +286,7 @@ async def set_alert(
         return _daemon_unreachable(server_url, e)
 
 
-async def delete_alert(rule_id: str, server_url: str = _DEFAULT_URL) -> dict[str, Any]:
+async def delete_alert(rule_id: str, server_url: Optional[str] = _DEFAULT_URL) -> dict[str, Any]:
     """Delete an alert rule by id."""
     try:
         return _client.delete_alert(rule_id, url=server_url)
@@ -290,7 +303,7 @@ async def delete_alert(rule_id: str, server_url: str = _DEFAULT_URL) -> dict[str
 # citing runs/steps with nebo:// links (e.g. nebo://run/<id>?step=<n>).
 
 
-async def get_tree(server_url: str = _DEFAULT_URL) -> dict[str, Any]:
+async def get_tree(server_url: Optional[str] = _DEFAULT_URL) -> dict[str, Any]:
     """Get the run tree: groups (with their docs) and per-run placements."""
     try:
         return _client.get_tree(url=server_url)
@@ -298,7 +311,7 @@ async def get_tree(server_url: str = _DEFAULT_URL) -> dict[str, Any]:
         return _daemon_unreachable(server_url, e)
 
 
-async def create_group(path: str, server_url: str = _DEFAULT_URL) -> dict[str, Any]:
+async def create_group(path: str, server_url: Optional[str] = _DEFAULT_URL) -> dict[str, Any]:
     """Create a group (and any missing ancestors), e.g. 'vision/detr/lr-sweep'."""
     try:
         return _client.create_group(path, url=server_url)
@@ -306,7 +319,7 @@ async def create_group(path: str, server_url: str = _DEFAULT_URL) -> dict[str, A
         return {"error": f"could not create group: {e}"}
 
 
-async def move_group(path: str, new_path: str, server_url: str = _DEFAULT_URL) -> dict[str, Any]:
+async def move_group(path: str, new_path: str, server_url: Optional[str] = _DEFAULT_URL) -> dict[str, Any]:
     """Rename/move a group subtree (its runs and docs move with it)."""
     try:
         return _client.move_group(path, new_path, url=server_url)
@@ -314,7 +327,7 @@ async def move_group(path: str, new_path: str, server_url: str = _DEFAULT_URL) -
         return {"error": f"could not move group: {e}"}
 
 
-async def delete_group(path: str, server_url: str = _DEFAULT_URL) -> dict[str, Any]:
+async def delete_group(path: str, server_url: Optional[str] = _DEFAULT_URL) -> dict[str, Any]:
     """Delete an empty group (refuses if it has member runs or subgroups)."""
     try:
         return _client.delete_group(path, url=server_url)
@@ -322,7 +335,7 @@ async def delete_group(path: str, server_url: str = _DEFAULT_URL) -> dict[str, A
         return {"error": f"could not delete group: {e}"}
 
 
-async def move_run(run_id: str, group: str = "", server_url: str = _DEFAULT_URL) -> dict[str, Any]:
+async def move_run(run_id: str, group: str = "", server_url: Optional[str] = _DEFAULT_URL) -> dict[str, Any]:
     """Place a run in a group (empty string = root). Auto-creates the target."""
     try:
         return _client.set_run_group(run_id, group, url=server_url)
@@ -330,7 +343,7 @@ async def move_run(run_id: str, group: str = "", server_url: str = _DEFAULT_URL)
         return {"error": f"could not move run: {e}"}
 
 
-async def get_group_doc(path: str, name: str = "README.md", server_url: str = _DEFAULT_URL) -> dict[str, Any]:
+async def get_group_doc(path: str, name: str = "README.md", server_url: Optional[str] = _DEFAULT_URL) -> dict[str, Any]:
     """Read a group's markdown doc (default README.md)."""
     try:
         content = _client.get_group_doc(path, name, url=server_url)
@@ -342,7 +355,7 @@ async def get_group_doc(path: str, name: str = "README.md", server_url: str = _D
 
 
 async def set_group_doc(
-    path: str, content: str, name: str = "README.md", server_url: str = _DEFAULT_URL,
+    path: str, content: str, name: str = "README.md", server_url: Optional[str] = _DEFAULT_URL,
 ) -> dict[str, Any]:
     """Write/overwrite a group's markdown doc (default README.md).
 
@@ -379,7 +392,7 @@ def _normalize_entries(entries: Any) -> list[dict[str, Any]]:
 async def log_metric(
     entries: Any,
     run_id: Optional[str] = None,
-    server_url: str = _DEFAULT_URL,
+    server_url: Optional[str] = _DEFAULT_URL,
 ) -> dict[str, Any]:
     """Push one or more metric points into a run.
 
@@ -401,7 +414,7 @@ async def log_metric(
 async def log_text(
     entries: Any,
     run_id: Optional[str] = None,
-    server_url: str = _DEFAULT_URL,
+    server_url: Optional[str] = _DEFAULT_URL,
 ) -> dict[str, Any]:
     """Push one or more text entries into a run.
 
@@ -421,7 +434,7 @@ async def log_text(
 async def log_image(
     entries: Any,
     run_id: Optional[str] = None,
-    server_url: str = _DEFAULT_URL,
+    server_url: Optional[str] = _DEFAULT_URL,
 ) -> dict[str, Any]:
     """Push one or more images into a run.
 
@@ -441,7 +454,7 @@ async def log_image(
 async def log_audio(
     entries: Any,
     run_id: Optional[str] = None,
-    server_url: str = _DEFAULT_URL,
+    server_url: Optional[str] = _DEFAULT_URL,
 ) -> dict[str, Any]:
     """Push one or more audio recordings into a run.
 

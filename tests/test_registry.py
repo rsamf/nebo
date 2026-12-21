@@ -222,3 +222,21 @@ def test_port_entry_address():
 def test_socket_entry_address():
     e = Entry(key=KEY, name="n", workspace="/w", pid=1, socket="/tmp/Nb/a.sock")
     assert e.address == "unix://%2Ftmp%2FNb%2Fa.sock"
+
+
+def test_gateway_port_default_and_env(monkeypatch):
+    monkeypatch.delenv("NEBO_GATEWAY_PORT", raising=False)
+    assert registry.gateway_port() == 7861
+    monkeypatch.setenv("NEBO_GATEWAY_PORT", "9100")
+    assert registry.gateway_port() == 9100
+
+
+def test_ui_url_socket_entry_points_at_gateway(monkeypatch):
+    monkeypatch.setenv("NEBO_GATEWAY_PORT", "9100")
+    e = Entry(key=KEY, name="proj-0123", workspace="/w", pid=1, socket="/tmp/a.sock")
+    assert e.ui_url == "http://localhost:9100/p/proj-0123/"
+
+
+def test_ui_url_port_entry_is_direct():
+    e = Entry(key=KEY, name="proj-0123", workspace="/w", pid=1, port=9001)
+    assert e.ui_url == "http://localhost:9001/"

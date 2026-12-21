@@ -9,10 +9,10 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-from typing import Any
+from typing import Any, Optional
 
 
-async def _handle_request(request: dict, server_url: str) -> dict:
+async def _handle_request(request: dict, server_url: Optional[str]) -> dict:
     """Handle a single MCP JSON-RPC request."""
     from nebo.mcp.server import MCP_TOOLS, handle_tool_call
 
@@ -87,16 +87,18 @@ async def _handle_request(request: dict, server_url: str) -> dict:
         }
 
 
-def run_stdio_bridge(port: int = 7861) -> None:
+def run_stdio_bridge(port: Optional[int] = None) -> None:
     """Run the MCP stdio bridge.
 
     Reads JSON-RPC messages from stdin line by line,
     dispatches to daemon, and writes responses to stdout.
 
     Args:
-        port: The daemon server port.
+        port: Pin the bridge to a daemon on this TCP port. Left as ``None``
+            (the default) the daemon is resolved on every tool call from
+            ``NEBO_WORKSPACE`` or the bridge's cwd, via the registry.
     """
-    server_url = f"http://localhost:{port}"
+    server_url = f"http://localhost:{port}" if port is not None else None
 
     async def _run() -> None:
         loop = asyncio.get_event_loop()

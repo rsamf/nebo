@@ -246,3 +246,207 @@ def test_wait_for_alert_hits_alerts_wait_endpoint(monkeypatch):
     qs = dict(p.split("=", 1) for p in url.split("?", 1)[1].split("&"))
     assert qs["timeout"] == "5"
     assert qs["min_level"] == "30"
+
+
+# ─── Workspace-scoped resolution ────────────────────────────────────────────
+
+import io
+import os
+import urllib.error
+from pathlib import Path
+import urllib.request
+
+import pytest
+
+from nebo import client as nebo_client
+from nebo.client import NoDaemonError
+from nebo.core.registry import Entry, Registration
+from nebo.core.unixhttp import unix_url
+from nebo.server.workspace import normalize_workspace, project_name, workspace_key
+from tests.unixserver import unix_http_server
+
+
+@pytest.fixture
+def project(tmp_path, monkeypatch) -> str:
+    ws = tmp_path / "proj" / ".nebo"
+    ws.mkdir(parents=True)
+    monkeypatch.delenv("NEBO_CLI_URL", raising=False)
+    monkeypatch.delenv("NEBO_CLI_PORT", raising=False)
+    return normalize_workspace(ws)
+
+
+def _register(ws: str, *, socket=None, port=None) -> Registration:
+    key = workspace_key(ws)
+    return Registration.acquire(Entry(
+        key=key, name=project_name(ws, key), workspace=ws, pid=os.getpid(),
+        socket=socket, port=port,
+    ))
+
+
+def _fake_7861(monkeypatch, *, health=None, error=None) -> list[str]:
+    """Stand in for whatever is (or isn't) on the legacy default port."""
+    probed: list[str] = []
+
+    def fake_urlopen(req, timeout=None):
+        url = req if isinstance(req, str) else req.full_url
+        probed.append(url)
+        if error is not None:
+            raise error
+        return io.BytesIO(json.dumps(health).encode("utf-8"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    return probed
+
+
+def test_resolves_registry_socket_for_workspace(project):
+    reg = _register(project, socket="/tmp/nb-test/a.sock")
+    try:
+        assert _resolve_url(workspace=project) == unix_url("/tmp/nb-test/a.sock")
+    finally:
+        reg.release()
+
+
+def test_resolves_registry_port_entry(project):
+    reg = _register(project, port=9001)
+    try:
+        assert _resolve_url(workspace=project) == "http://localhost:9001"
+    finally:
+        reg.release()
+
+
+def test_env_workspace_is_used(project, monkeypatch):
+    monkeypatch.setenv("NEBO_WORKSPACE", project)
+    reg = _register(project, port=9002)
+    try:
+        assert _resolve_url() == "http://localhost:9002"
+    finally:
+        reg.release()
+
+
+def test_cwd_discovery_is_used(project, monkeypatch):
+    sub = Path(project).parent / "src" / "deep"
+    sub.mkdir(parents=True)
+    monkeypatch.delenv("NEBO_NO_DISCOVERY", raising=False)
+    monkeypatch.chdir(sub)
+    reg = _register(project, port=9003)
+    try:
+        assert _resolve_url() == "http://localhost:9003"
+    finally:
+        reg.release()
+
+
+def test_explicit_url_and_port_beat_registry(project, monkeypatch):
+    monkeypatch.setenv("NEBO_WORKSPACE", project)
+    reg = _register(project, port=9004)
+    try:
+        assert _resolve_url(url="http://x.test:1") == "http://x.test:1"
+        assert _resolve_url(port=9999) == "http://localhost:9999"
+    finally:
+        reg.release()
+
+
+def test_explicit_kwargs_beat_env(project, monkeypatch):
+    monkeypatch.setenv("NEBO_CLI_URL", "http://env.test")
+    assert _resolve_url(port=9999) == "http://localhost:9999"
+    reg = _register(project, port=9005)
+    try:
+        assert _resolve_url(workspace=project) == "http://localhost:9005"
+    finally:
+        reg.release()
+
+
+def test_env_url_beats_env_workspace(project, monkeypatch):
+    monkeypatch.setenv("NEBO_WORKSPACE", project)
+    monkeypatch.setenv("NEBO_CLI_URL", "http://env.test")
+    assert _resolve_url() == "http://env.test"
+
+
+def test_no_fallback_when_health_key_mismatches(project, monkeypatch):
+    """A workspace with no daemon must not reach another project's daemon
+    that happens to hold the default port."""
+    probed = _fake_7861(monkeypatch, health={"status": "ok", "workspace_key": "f" * 16})
+    with pytest.raises(NoDaemonError) as exc:
+        _resolve_url(workspace=project)
+    assert probed == ["http://localhost:7861/health"]
+    assert project in str(exc.value) and "nebo serve" in str(exc.value)
+    assert exc.value.workspace == project
+
+
+def test_no_fallback_when_health_has_no_identity(project, monkeypatch):
+    _fake_7861(monkeypatch, health={"status": "ok"})  # an older daemon
+    with pytest.raises(NoDaemonError):
+        _resolve_url(workspace=project)
+
+
+def test_no_fallback_when_nothing_listens(project, monkeypatch):
+    _fake_7861(monkeypatch, error=urllib.error.URLError("refused"))
+    with pytest.raises(NoDaemonError):
+        _resolve_url(workspace=project)
+
+
+def test_fallback_accepted_when_health_key_matches(project, monkeypatch):
+    _fake_7861(monkeypatch, health={"workspace_key": workspace_key(project)})
+    assert _resolve_url(workspace=project) == "http://localhost:7861"
+
+
+def test_default_when_no_workspace(monkeypatch):
+    monkeypatch.delenv("NEBO_CLI_URL", raising=False)
+    monkeypatch.delenv("NEBO_CLI_PORT", raising=False)
+    probed = _fake_7861(monkeypatch, error=AssertionError("must not probe"))
+    assert _resolve_url() == "http://localhost:7861"
+    assert probed == []
+
+
+def test_get_over_registered_socket(project):
+    with unix_http_server() as (sock, seen):
+        reg = _register(project, socket=sock)
+        try:
+            assert nebo_client.get_run_history(workspace=project) == {"ok": True}
+        finally:
+            reg.release()
+    assert seen.requests[0]["path"] == "/runs"
+
+
+def test_every_low_level_helper_accepts_workspace(project):
+    def respond(seen):
+        return 200, {"Content-Type": "application/json"}, b"{}"
+
+    with unix_http_server(respond) as (sock, seen):
+        reg = _register(project, socket=sock)
+        try:
+            nebo_client.get_health(workspace=project)                       # _get
+            nebo_client.load_file("/x.nebo", workspace=project)             # _post
+            nebo_client.delete_alert("r1", workspace=project)               # _request_json
+            nebo_client.get_group_doc("g", "notes.md", workspace=project)   # _raw
+            nebo_client.get_media("r1", "abc", workspace=project)           # get_media
+        finally:
+            reg.release()
+    assert [r["method"] for r in seen.requests] == ["GET", "POST", "DELETE", "GET", "GET"]
+
+
+def test_daemon_info_for_socket_daemon(project, monkeypatch):
+    name = project_name(project, workspace_key(project))
+    monkeypatch.setenv("NEBO_GATEWAY_PORT", "9100")
+
+    def respond(seen):
+        body = {"status": "ok", "project": name, "workspace": project, "mode": "local"}
+        return 200, {"Content-Type": "application/json"}, json.dumps(body).encode()
+
+    with unix_http_server(respond) as (sock, _):
+        reg = _register(project, socket=sock)
+        try:
+            info = nebo_client.daemon_info(workspace=project)
+        finally:
+            reg.release()
+    assert info["address"] == unix_url(sock)
+    assert info["project"] == name
+    assert info["workspace"] == project
+    assert info["mode"] == "local"
+    assert info["ui_url"] == f"http://localhost:9100/p/{name}/"
+
+
+def test_daemon_info_for_direct_daemon(monkeypatch):
+    _fake_7861(monkeypatch, health={"status": "ok", "project": "p-1", "mode": "local"})
+    info = nebo_client.daemon_info(port=9001)
+    assert info["address"] == "http://localhost:9001"
+    assert info["ui_url"] == "http://localhost:9001/"

@@ -4,9 +4,19 @@ Both `nebo/mcp/tools.py` and `nebo/cli.py` call into this module. It is the
 only code outside `nebo/server/` that imports `urllib.request`.
 
 Connection settings resolve in this order:
-  1. Explicit kwargs (`url=`, `port=`, `api_token=`).
-  2. Environment (`NEBO_CLI_URL`, `NEBO_CLI_PORT`, `NEBO_API_TOKEN`).
-  3. Defaults (`http://localhost:7861`, no token).
+  1. Explicit kwargs (`url=`, `port=`, `workspace=`, `api_token=`).
+  2. Environment (`NEBO_CLI_URL`, `NEBO_CLI_PORT`, `NEBO_WORKSPACE`,
+     `NEBO_API_TOKEN`).
+  3. The daemon registered for the workspace that owns the cwd (nearest
+     `.nebo/` upward — see `nebo.server.workspace.find_workspace`).
+  4. Defaults (`http://localhost:7861`, no token).
+
+A workspace's daemon is found through the registry (`nebo.core.registry`)
+and reached at whatever address it registered — usually a Unix socket,
+spelled `unix://…` and opened by `nebo.core.unixhttp`. When a workspace
+resolves but nothing serves it, the call fails with `NoDaemonError` rather
+than falling through to the default port, where some *other* project's
+daemon may be listening.
 """
 from __future__ import annotations
 
@@ -21,17 +31,79 @@ import urllib.request
 from typing import Any, Optional
 
 
+from nebo.core.unixhttp import is_unix_url, urlopen as _urlopen
+
 DEFAULT_PORT = 7861
+_DEFAULT_URL = f"http://localhost:{DEFAULT_PORT}"
 
 
-def _resolve_url(url: Optional[str] = None, port: Optional[int] = None) -> str:
+class NoDaemonError(RuntimeError):
+    """The call is about a workspace that no live daemon is serving."""
+
+    def __init__(self, workspace: str) -> None:
+        self.workspace = workspace
+        super().__init__(
+            f"no nebo daemon is serving {workspace} — run `nebo serve` in "
+            "that project (or pass --url/--port to name a daemon explicitly)"
+        )
+
+
+def _default_port_serves(key: str) -> bool:
+    """Whether the daemon on the default port (if any) serves workspace ``key``.
+
+    A daemon started outside the registry — the Docker image's bare uvicorn
+    launch, an older nebo — is still reachable this way, but only once its
+    own /health confirms it is the right one.
+    """
+    try:
+        with _urlopen(f"{_DEFAULT_URL}/health", timeout=1.0) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return False
+    return isinstance(body, dict) and body.get("workspace_key") == key
+
+
+def _workspace_url(workspace: str) -> str:
+    from nebo.core import registry
+    from nebo.server.workspace import workspace_key
+
+    key = workspace_key(workspace)
+    entry = registry.lookup(key)
+    if entry is not None:
+        return entry.address
+    if _default_port_serves(key):
+        return _DEFAULT_URL
+    raise NoDaemonError(workspace)
+
+
+def _resolve_url(
+    url: Optional[str] = None,
+    port: Optional[int] = None,
+    workspace: Optional[str] = None,
+) -> str:
+    # Explicit arguments first, most specific first.
     if url:
         return url
+    if port is not None:
+        return f"http://localhost:{port}"
+    if workspace:
+        from nebo.server.workspace import normalize_workspace
+
+        return _workspace_url(normalize_workspace(workspace))
+    # Then the environment, same order.
     env_url = os.environ.get("NEBO_CLI_URL")
     if env_url:
         return env_url
-    p = port if port is not None else int(os.environ.get("NEBO_CLI_PORT") or DEFAULT_PORT)
-    return f"http://localhost:{p}"
+    env_port = os.environ.get("NEBO_CLI_PORT")
+    if env_port:
+        return f"http://localhost:{int(env_port)}"
+    # Then the workspace named by NEBO_WORKSPACE or owning the cwd.
+    from nebo.server.workspace import resolve_workspace
+
+    resolved = resolve_workspace()
+    if resolved is not None:
+        return _workspace_url(resolved)
+    return _DEFAULT_URL
 
 
 def _resolve_token(api_token: Optional[str] = None) -> Optional[str]:
@@ -46,15 +118,16 @@ def _get(
     url: Optional[str] = None,
     port: Optional[int] = None,
     api_token: Optional[str] = None,
+    workspace: Optional[str] = None,
     timeout: float = 5.0,
 ) -> Any:
-    base = _resolve_url(url=url, port=port)
+    base = _resolve_url(url=url, port=port, workspace=workspace)
     token = _resolve_token(api_token)
     full_url = f"{base}{path}"
     req = urllib.request.Request(full_url, method="GET")
     if token:
         req.add_header("X-Nebo-Token", token)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -65,9 +138,10 @@ def _post(
     url: Optional[str] = None,
     port: Optional[int] = None,
     api_token: Optional[str] = None,
+    workspace: Optional[str] = None,
     timeout: float = 10.0,
 ) -> Any:
-    base = _resolve_url(url=url, port=port)
+    base = _resolve_url(url=url, port=port, workspace=workspace)
     token = _resolve_token(api_token)
     full_url = f"{base}{path}"
     data = json.dumps(body).encode("utf-8")
@@ -75,7 +149,7 @@ def _post(
     req.add_header("Content-Type", "application/json")
     if token:
         req.add_header("X-Nebo-Token", token)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -87,6 +161,34 @@ def _run_scope(run_id: Optional[str]) -> str:
 
 def get_health(**conn) -> Any:
     return _get("/health", **conn)
+
+
+def daemon_info(
+    url: Optional[str] = None,
+    port: Optional[int] = None,
+    api_token: Optional[str] = None,
+    workspace: Optional[str] = None,
+) -> dict[str, Any]:
+    """Which daemon these connection settings reach, and where its UI is."""
+    address = _resolve_url(url=url, port=port, workspace=workspace)
+    health = _get("/health", url=address, api_token=api_token)
+    project = health.get("project")
+    if is_unix_url(address):
+        # A browser can't dial a Unix socket; the gateway fronts it.
+        from nebo.core.registry import gateway_port
+
+        ui_url = (
+            f"http://localhost:{gateway_port()}/p/{project}/" if project else None
+        )
+    else:
+        ui_url = address.rstrip("/") + "/"
+    return {
+        "address": address,
+        "project": project,
+        "workspace": health.get("workspace"),
+        "mode": health.get("mode"),
+        "ui_url": ui_url,
+    }
 
 
 def get_run_history(**conn) -> Any:
@@ -214,6 +316,7 @@ def get_media(
     url: Optional[str] = None,
     port: Optional[int] = None,
     api_token: Optional[str] = None,
+    workspace: Optional[str] = None,
     timeout: float = 10.0,
 ) -> tuple[bytes, str]:
     """Fetch one media object's raw bytes. Returns (bytes, content_type).
@@ -221,13 +324,13 @@ def get_media(
     media_id comes from list_images/list_audio; it is content-addressed,
     so the same id always yields the same bytes.
     """
-    base = _resolve_url(url=url, port=port)
+    base = _resolve_url(url=url, port=port, workspace=workspace)
     token = _resolve_token(api_token)
     path = f"/runs/{urllib.parse.quote(run_id)}/media/{urllib.parse.quote(media_id)}"
     req = urllib.request.Request(f"{base}{path}", method="GET")
     if token:
         req.add_header("X-Nebo-Token", token)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _urlopen(req, timeout=timeout) as resp:
         ctype = resp.headers.get("Content-Type", "application/octet-stream")
         return resp.read(), ctype
 
@@ -331,9 +434,10 @@ def _request_json(
     url: Optional[str] = None,
     port: Optional[int] = None,
     api_token: Optional[str] = None,
+    workspace: Optional[str] = None,
     timeout: float = 10.0,
 ) -> Any:
-    base = _resolve_url(url=url, port=port)
+    base = _resolve_url(url=url, port=port, workspace=workspace)
     token = _resolve_token(api_token)
     data = json.dumps(body).encode("utf-8") if body is not None else None
     req = urllib.request.Request(f"{base}{path}", data=data, method=method)
@@ -341,7 +445,7 @@ def _request_json(
         req.add_header("Content-Type", "application/json")
     if token:
         req.add_header("X-Nebo-Token", token)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _urlopen(req, timeout=timeout) as resp:
         raw = resp.read().decode("utf-8")
         return json.loads(raw) if raw else {}
 
@@ -383,10 +487,11 @@ def _raw(
     path: str, *, method: str, data: Optional[bytes] = None,
     content_type: Optional[str] = None, url: Optional[str] = None,
     port: Optional[int] = None, api_token: Optional[str] = None,
+    workspace: Optional[str] = None,
     timeout: float = 10.0,
 ) -> tuple[int, str]:
     """Send a request returning (status, text); 4xx/5xx don't raise."""
-    base = _resolve_url(url=url, port=port)
+    base = _resolve_url(url=url, port=port, workspace=workspace)
     token = _resolve_token(api_token)
     req = urllib.request.Request(f"{base}{path}", data=data, method=method)
     if content_type:
@@ -394,7 +499,7 @@ def _raw(
     if token:
         req.add_header("X-Nebo-Token", token)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _urlopen(req, timeout=timeout) as resp:
             return resp.status, resp.read().decode("utf-8")
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode("utf-8")

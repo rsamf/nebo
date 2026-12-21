@@ -39,6 +39,12 @@ MAX_SOCKET_PATH = 100
 # retries this long before concluding a real daemon holds it.
 _ACQUIRE_RETRY_S = 0.5
 _KEY_RE = re.compile(r"^[0-9a-f]{16}$")
+DEFAULT_GATEWAY_PORT = 7861
+
+
+def gateway_port() -> int:
+    """The TCP port the browser gateway listens on (``NEBO_GATEWAY_PORT``)."""
+    return int(os.environ.get("NEBO_GATEWAY_PORT") or DEFAULT_GATEWAY_PORT)
 _LOOPBACK_HOSTS = {None, "", "localhost", "127.0.0.1", "0.0.0.0", "::", "::1"}
 
 
@@ -134,6 +140,15 @@ class Entry:
             return unix_url(self.socket)
         host = "localhost" if self.host in _LOOPBACK_HOSTS else self.host
         return f"http://{host}:{self.port}"
+
+    @property
+    def ui_url(self) -> str:
+        """Where a browser opens this project: under the gateway for a
+        socket daemon (browsers can't dial a Unix socket), directly for a
+        TCP one."""
+        if self.socket:
+            return f"http://localhost:{gateway_port()}/p/{self.name}/"
+        return self.address + "/"
 
 
 def _read_entry(key: str) -> Optional[Entry]:

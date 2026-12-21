@@ -293,3 +293,94 @@ class TestMCPDispatcher:
         from nebo.mcp.tools import get_run_history
         result = await get_run_history("http://localhost:19999")
         assert "error" in result
+
+
+# ─── Workspace-scoped resolution (no fixed port) ────────────────────────────
+
+
+class TestWorkspaceResolution:
+    @staticmethod
+    def _register(ws: str, sock: str):
+        import os
+
+        from nebo.core.registry import Entry, Registration
+        from nebo.server.workspace import project_name, workspace_key
+
+        key = workspace_key(ws)
+        return Registration.acquire(Entry(
+            key=key, name=project_name(ws, key), workspace=ws,
+            pid=os.getpid(), socket=sock,
+        ))
+
+    @pytest.mark.asyncio
+    async def test_mcp_bridge_resolves_per_call(self, tmp_path, monkeypatch):
+        """The bridge is long-lived; a daemon that restarts (or starts late)
+        must be picked up on the next call, not at bridge startup."""
+        import json
+
+        from nebo.mcp.server import handle_tool_call
+        from nebo.server.workspace import normalize_workspace
+        from tests.unixserver import unix_http_server
+
+        ws_dir = tmp_path / "proj" / ".nebo"
+        ws_dir.mkdir(parents=True)
+        ws = normalize_workspace(ws_dir)
+        monkeypatch.setenv("NEBO_WORKSPACE", ws)
+        monkeypatch.delenv("NEBO_CLI_URL", raising=False)
+        monkeypatch.delenv("NEBO_CLI_PORT", raising=False)
+
+        def responder(tag):
+            def respond(seen):
+                body = json.dumps({"runs": [{"id": tag}]}).encode()
+                return 200, {"Content-Type": "application/json"}, body
+            return respond
+
+        with unix_http_server(responder("first")) as (sock1, _):
+            reg = self._register(ws, sock1)
+            result = await handle_tool_call("nebo_get_run_history", {})
+            reg.release()
+        assert result == {"runs": [{"id": "first"}]}
+
+        with unix_http_server(responder("second")) as (sock2, _):
+            reg = self._register(ws, sock2)
+            result = await handle_tool_call("nebo_get_run_history", {})
+            reg.release()
+        assert result == {"runs": [{"id": "second"}]}
+
+    @pytest.mark.asyncio
+    async def test_no_daemon_for_workspace_is_reported(self, tmp_path, monkeypatch):
+        import urllib.error
+        import urllib.request
+
+        from nebo.mcp.tools import get_graph, get_run_history
+        from nebo.server.workspace import normalize_workspace
+
+        ws_dir = tmp_path / "proj" / ".nebo"
+        ws_dir.mkdir(parents=True)
+        ws = normalize_workspace(ws_dir)
+        monkeypatch.setenv("NEBO_WORKSPACE", ws)
+        monkeypatch.delenv("NEBO_CLI_URL", raising=False)
+        monkeypatch.delenv("NEBO_CLI_PORT", raising=False)
+
+        def refuse(req, timeout=None):
+            raise urllib.error.URLError("refused")
+
+        monkeypatch.setattr(urllib.request, "urlopen", refuse)
+        # Every tool's error names the workspace and the fix...
+        result = await get_run_history()
+        assert ws in result["error"] and "nebo serve" in result["error"]
+        # ...and the shared envelope no longer points at a fixed port.
+        result = await get_graph()
+        assert ws in result["error"]
+        assert "unreachable at" not in result["error"]
+        assert "nebo serve" in result["hint"] and "7861" not in result["hint"]
+
+    def test_stdio_bridge_defaults_to_no_fixed_url(self):
+        import inspect
+
+        from nebo.mcp.server import handle_tool_call, run_mcp_server
+        from nebo.mcp.stdio import run_stdio_bridge
+
+        assert inspect.signature(run_stdio_bridge).parameters["port"].default is None
+        assert inspect.signature(run_mcp_server).parameters["port"].default is None
+        assert inspect.signature(handle_tool_call).parameters["server_url"].default is None
