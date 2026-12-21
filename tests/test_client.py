@@ -1122,3 +1122,69 @@ class TestUnixSocketTransport:
         client = NetworkTransport(base_url=unix_url(tmp_path / "gone.sock"))
         assert client.connect() is False
         assert not getattr(client, "_fatal", False)
+
+
+class TestGatewayIsNotADaemon:
+    """`localhost:7861` used to be the daemon; it is now the gateway. Pointing
+    the SDK at it must say so, not "could not reach" followed by "connected"."""
+
+    def test_connect_to_the_gateway_is_fatal_with_guidance(self, monkeypatch) -> None:
+        from nebo.core.client import NotADaemonError
+        from tests.conftest import gateway_refusal
+
+        monkeypatch.setattr("urllib.request.urlopen", gateway_refusal())
+        client = NetworkTransport(base_url="http://localhost:7861")
+        assert client.connect() is False
+        assert client._fatal is True
+        assert client._policy_exc is NotADaemonError
+        message = client._policy_error
+        assert "http://localhost:7861 is the nebo gateway, not a daemon" in message
+        assert 'uri="daemon://"' in message and "nebo serve --remote" in message
+
+    def test_unknown_project_behind_the_gateway_names_the_running_ones(self, monkeypatch) -> None:
+        from tests.conftest import gateway_refusal
+
+        monkeypatch.setattr(
+            "urllib.request.urlopen",
+            gateway_refusal("unknown_project", projects=["alpha-aaaa", "beta-bbbb"]),
+        )
+        client = NetworkTransport(base_url="http://localhost:7861/p/gone-0000")
+        assert client.connect() is False and client._fatal is True
+        assert "no running project" in client._policy_error
+        assert "alpha-aaaa, beta-bbbb" in client._policy_error
+
+    def test_an_ordinary_404_is_not_mistaken_for_the_gateway(self, monkeypatch) -> None:
+        import io
+        import urllib.error
+
+        def not_found(req, timeout=None):
+            raise urllib.error.HTTPError(
+                "http://x/health", 404, "Not Found", {}, io.BytesIO(b'{"detail": "nope"}')
+            )
+
+        monkeypatch.setattr("urllib.request.urlopen", not_found)
+        client = NetworkTransport(base_url="http://localhost:7861")
+        assert client.connect() is False
+        assert not client._fatal and client._policy_error is None
+
+    def test_local_only_still_raises_its_own_error_type(self, monkeypatch) -> None:
+        from nebo.core.client import DaemonLocalOnlyError
+
+        client = NetworkTransport(base_url="http://localhost:19998")
+        assert client._policy_exc is DaemonLocalOnlyError
+
+    def test_init_raises_not_a_daemon_error(self, monkeypatch) -> None:
+        import nebo as nb
+        from nebo.core.state import SessionState
+        from tests.conftest import gateway_refusal
+
+        monkeypatch.delenv("NEBO_URI", raising=False)
+        monkeypatch.setattr("urllib.request.urlopen", gateway_refusal())
+        SessionState.reset_singleton()
+        nb._auto_init_done = False
+        try:
+            with pytest.raises(nb.NotADaemonError, match="nebo gateway"):
+                nb.init(uri="localhost:7861")
+        finally:
+            SessionState.reset_singleton()
+            nb._auto_init_done = False

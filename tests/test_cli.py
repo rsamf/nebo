@@ -1291,3 +1291,205 @@ def test_stop_without_flock_never_signals(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "kill", never)
     out = _run_cli(["stop", "--workspace", ws])
     assert "4321" in out and "Stopped" not in out
+
+
+# ─── Top-level help: grouped commands ───────────────────────────────────────
+
+
+def _top_help(argv: list[str]) -> str:
+    buf = io.StringIO()
+    with redirect_stdout(buf), patch("sys.argv", ["nebo"] + argv):
+        try:
+            main()
+        except SystemExit:
+            pass
+    return buf.getvalue()
+
+
+def _registered_commands() -> set[str]:
+    from nebo.cli import _build_parser
+
+    parser = _build_parser()
+    (sub,) = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
+    return set(sub.choices)
+
+
+def test_top_level_help_groups_commands_under_headings():
+    out = _top_help(["--help"])
+    headings = ["Daemon:", "Runs:", "Run data:", "Agents and deployment:"]
+    positions = [out.index(h) for h in headings]  # ValueError if one is missing
+    assert positions == sorted(positions)
+    # Each command sits under its heading, indented, with its one-line help.
+    assert "\n  serve " in out and "Start the persistent daemon server" in out
+    assert out.index("Daemon:") < out.index("\n  projects ") < out.index("Runs:")
+    assert out.index("Run data:") < out.index("\n  metrics ") < out.index("Agents and deployment:")
+    assert "nebo <command> --help" in out
+
+
+def test_top_level_help_has_no_brace_list_of_commands():
+    out = _top_help(["--help"])
+    assert "{serve" not in out and "positional arguments" not in out
+    assert out.splitlines()[0] == "usage: nebo [-h] [-v] <command> [options]"
+
+
+def test_help_lists_every_public_command_exactly_once():
+    from nebo.cli import _COMMAND_GROUPS, _HIDDEN_COMMANDS
+
+    grouped = [name for _, names in _COMMAND_GROUPS for name in names]
+    assert len(grouped) == len(set(grouped)), "a command is in two groups"
+    # A new subcommand must be placed in a group (or deliberately hidden) —
+    # otherwise it would silently vanish from `nebo --help`.
+    assert set(grouped) | _HIDDEN_COMMANDS == _registered_commands()
+    assert not set(grouped) & _HIDDEN_COMMANDS
+    out = _top_help(["--help"])
+    for name in grouped:
+        assert out.count(f"\n  {name} ") == 1, name
+
+
+def test_internal_command_is_hidden_from_help_but_still_registered():
+    out = _top_help(["--help"])
+    assert "mcp-stdio" not in out
+    assert "mcp-stdio" in _registered_commands()
+
+
+def test_bare_nebo_prints_the_same_grouped_help():
+    assert _top_help([]) == _top_help(["--help"])
+
+
+def test_subcommand_usage_is_not_polluted_by_the_top_level_usage():
+    out = _top_help(["stop", "--help"])
+    assert out.splitlines()[0].startswith("usage: nebo stop [-h]")
+    out = _top_help(["runs", "list", "--help"])
+    assert out.splitlines()[0].startswith("usage: nebo runs list [-h]")
+
+
+def test_unknown_command_error_is_short_and_suggests_a_match():
+    code, err = _run_cli_with_stderr(["project"])
+    assert code == 2
+    assert "unknown command 'project'" in err
+    assert "did you mean 'projects'?" in err
+    assert "nebo --help" in err
+    assert "choose from" not in err and "mcp-stdio" not in err
+
+
+def test_unknown_command_without_a_close_match():
+    code, err = _run_cli_with_stderr(["zzzzzz"])
+    assert code == 2 and "unknown command 'zzzzzz'" in err
+    assert "did you mean" not in err
+
+
+def test_subcommand_argument_errors_are_untouched():
+    code, err = _run_cli_with_stderr(["serve", "--read", "sometimes"])
+    assert code == 2 and "invalid choice: 'sometimes'" in err
+
+
+# ─── Messages: the gateway, project directories, failed background starts ───
+
+
+def test_gateway_reply_is_a_clean_cli_error(monkeypatch):
+    import urllib.request
+
+    from tests.conftest import gateway_refusal
+
+    monkeypatch.delenv("NEBO_CLI_URL", raising=False)
+    monkeypatch.delenv("NEBO_CLI_PORT", raising=False)
+    monkeypatch.setattr(urllib.request, "urlopen", gateway_refusal())
+    code, err = _run_cli_with_stderr(["graph", "show"])
+    assert code == 1
+    assert "is the nebo gateway, not a daemon" in err and "nebo projects" in err
+    assert "HTTP 404" not in err and "Traceback" not in err
+
+
+def test_status_outside_a_project_explains_the_gateway(monkeypatch):
+    import urllib.request
+
+    from tests.conftest import gateway_refusal
+
+    monkeypatch.delenv("NEBO_CLI_URL", raising=False)
+    monkeypatch.delenv("NEBO_CLI_PORT", raising=False)
+    monkeypatch.setattr(urllib.request, "urlopen", gateway_refusal())
+    out = _run_cli(["status"])
+    assert "is the nebo gateway, not a daemon" in out and "nebo projects" in out
+    assert "Nebo daemon is not running." not in out
+
+
+def test_stop_accepts_the_project_directory(tmp_path):
+    ws = _ws(tmp_path)
+    proc = _held_registration(ws)
+    try:
+        out = _run_cli(["stop", "--workspace", str(tmp_path / "proj")])
+        assert proc.wait(timeout=5) == -signal.SIGTERM
+        assert "Stopped" in out
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+
+def _serve_holder(ws: str):
+    from nebo.core import registry
+    from nebo.core.registry import Entry, Registration
+
+    key, name = _names(ws)
+    return Registration.acquire(Entry(
+        key=key, name=name, workspace=ws, pid=os.getpid(),
+        socket=str(registry.socket_path(key)),
+    ))
+
+
+def test_serve_already_running_makes_sure_the_printed_url_works(tmp_path, fake_launch):
+    """The gateway exits a minute after the last daemon it saw, and a daemon
+    may have been started with --no-gateway. The URL we print must be live."""
+    ws = _ws(tmp_path)
+    reg = _serve_holder(ws)
+    try:
+        out = _run_cli(["serve", "--logdir", ws, "--no-cache"])
+    finally:
+        reg.release()
+    assert fake_launch["gateway"] == [None]
+    assert f"UI: http://localhost:7861/p/{_names(ws)[1]}/" in out
+    assert fake_launch["uvicorn"] == []
+
+
+def test_serve_already_running_says_when_the_gateway_is_unavailable(tmp_path, fake_launch):
+    fake_launch["gateway_result"] = (False, "port 7861 is in use by another program")
+    ws = _ws(tmp_path)
+    reg = _serve_holder(ws)
+    try:
+        out = _run_cli(["serve", "--logdir", ws, "--no-cache"])
+    finally:
+        reg.release()
+    assert "already running" in out
+    assert "port 7861 is in use" in out and "nebo gateway --port" in out
+    assert f"UI: http://localhost:7861/p/" not in out
+
+
+def test_serve_already_running_respects_no_gateway(tmp_path, fake_launch):
+    ws = _ws(tmp_path)
+    reg = _serve_holder(ws)
+    try:
+        out = _run_cli(["serve", "--logdir", ws, "--no-cache", "--no-gateway"])
+    finally:
+        reg.release()
+    assert fake_launch["gateway"] == [] and "nebo gateway" in out
+
+
+def test_background_start_failure_shows_the_daemons_own_error(tmp_path, serve_env, monkeypatch):
+    """A real `nebo serve -d` whose daemon dies during startup. Its stderr
+    used to go to /dev/null, leaving only "run without -d to see why"."""
+    from nebo.core import registry
+
+    ws = _ws(tmp_path)
+    key, _ = _names(ws)
+    # Both remote modes at once is a startup error raised inside the daemon.
+    monkeypatch.setenv("NEBO_REMOTE_EPHEMERAL", "1")
+    code, err = _run_cli_with_stderr([
+        "serve", "-d", "--logdir", ws, "--no-cache", "--no-gateway",
+        "--remote", str(tmp_path / "remote"),
+    ])
+    log = registry.daemons_dir() / f"{key}.log"
+    assert code == 1
+    assert "failed to start" in err
+    assert "mutually exclusive" in err          # the daemon's actual reason
+    assert 'File "' not in err and "Traceback" not in err  # ...not its stack
+    assert str(log) in err and log.exists()
+    assert registry.lookup(key) is None

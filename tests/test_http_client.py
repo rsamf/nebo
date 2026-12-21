@@ -450,3 +450,80 @@ def test_daemon_info_for_direct_daemon(monkeypatch):
     info = nebo_client.daemon_info(port=9001)
     assert info["address"] == "http://localhost:9001"
     assert info["ui_url"] == "http://localhost:9001/"
+
+
+# ─── The gateway is not a daemon; a project dir is not its workspace ────────
+
+
+def test_gateway_reply_raises_not_a_daemon_error(monkeypatch):
+    from nebo.client import NotADaemonError
+    from tests.conftest import gateway_refusal
+
+    monkeypatch.delenv("NEBO_CLI_URL", raising=False)
+    monkeypatch.delenv("NEBO_CLI_PORT", raising=False)
+    monkeypatch.setattr(urllib.request, "urlopen", gateway_refusal())
+    with pytest.raises(NotADaemonError) as exc:
+        nebo_client.get_run_history()
+    message = str(exc.value)
+    assert "http://localhost:7861 is the nebo gateway, not a daemon" in message
+    assert "--workspace" in message and "nebo projects" in message
+
+
+def test_unknown_project_reply_names_the_running_projects(monkeypatch):
+    from nebo.client import NotADaemonError
+    from tests.conftest import gateway_refusal
+
+    monkeypatch.setattr(
+        urllib.request, "urlopen", gateway_refusal("unknown_project", projects=["alpha-aaaa"])
+    )
+    with pytest.raises(NotADaemonError, match="no running project.*alpha-aaaa"):
+        nebo_client.get_run_history(url="http://localhost:7861/p/gone-0000")
+
+
+def test_other_http_errors_pass_through_with_their_body(monkeypatch):
+    """Looking inside an error for the gateway marker must not eat the body
+    that the CLI prints for real daemon errors."""
+    def unprocessable(req, timeout=None):
+        raise urllib.error.HTTPError(
+            "http://x/runs", 422, "Unprocessable", {}, io.BytesIO(b'{"detail": "bad points"}')
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", unprocessable)
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        nebo_client.get_run_history(url="http://x")
+    assert exc.value.code == 422
+    assert exc.value.read() == b'{"detail": "bad points"}'
+
+
+def test_workspace_given_as_project_dir_finds_its_daemon(project):
+    """`--workspace ~/proj` is the natural thing to type; the workspace is
+    ~/proj/.nebo."""
+    reg = _register(project, port=9010)
+    try:
+        project_dir = str(Path(project).parent)
+        assert _resolve_url(workspace=project_dir) == "http://localhost:9010"
+        assert nebo_client.find_daemon(project_dir)[0] == project
+    finally:
+        reg.release()
+
+
+def test_no_daemon_error_names_the_real_workspace(project, monkeypatch):
+    _fake_7861(monkeypatch, error=urllib.error.URLError("refused"))
+    with pytest.raises(NoDaemonError) as exc:
+        _resolve_url(workspace=str(Path(project).parent))
+    assert exc.value.workspace == project
+
+
+def test_a_directory_served_as_its_own_workspace_wins(tmp_path, monkeypatch):
+    """`nebo serve --logdir /data/runs` makes /data/runs the workspace even
+    if it happens to contain a .nebo/ — an exact match is never second-guessed."""
+    monkeypatch.delenv("NEBO_CLI_URL", raising=False)
+    monkeypatch.delenv("NEBO_CLI_PORT", raising=False)
+    runs = tmp_path / "runs"
+    (runs / ".nebo").mkdir(parents=True)
+    ws = normalize_workspace(runs)
+    reg = _register(ws, port=9011)
+    try:
+        assert _resolve_url(workspace=str(runs)) == "http://localhost:9011"
+    finally:
+        reg.release()

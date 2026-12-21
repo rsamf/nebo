@@ -329,6 +329,9 @@ Initialization
     :param group: Run-tree group path this run is born into (e.g. ``"vision/detr/lr-sweep"``), organizing it in the UI/CLI tree. ``nb.start_run(group=)`` overrides per run; ``NEBO_GROUP`` overrides both. Invalid paths raise ``ValueError``.
     :param webhook_url: Slack-compatible webhook URL for ``nb.alert()``.
     :param webhook_min_level: Minimum ``AlertLevel`` that fires the webhook.
+    :raises nb.NotADaemonError: In network mode, if the address is the nebo
+        gateway (port 7861 by default) rather than a daemon. Use
+        ``uri="daemon://"`` to reach the project's daemon.
     :raises nb.DaemonLocalOnlyError: In network mode, if the daemon is
         running local-only (plain ``nebo serve``) and so refuses network
         runs — restart it with ``--remote`` or ``--remote-ephemeral``. Raised

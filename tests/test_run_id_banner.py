@@ -88,3 +88,30 @@ def test_init_alone_creates_no_files(tmp_path, monkeypatch):
     # logdir is created by resolve_uri eagerly (mkdir is fine), but no
     # *.nebo file should exist inside it.
     assert list(logdir.glob("*.nebo")) == [], list(logdir.glob("*.nebo"))
+
+
+def test_banner_does_not_claim_connected_when_the_daemon_is_unreachable(monkeypatch, capsys):
+    """The warning says the daemon could not be reached; the very next line
+    must not announce a "connected run"."""
+    import socket
+
+    with socket.socket() as probe:  # a port nothing listens on
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    _reset()
+    monkeypatch.delenv("NEBO_QUIET", raising=False)
+    monkeypatch.delenv("NEBO_URI", raising=False)
+    try:
+        nb.init(uri=f"127.0.0.1:{port}")
+        nb.log_text("text", "trigger materialization")
+        captured = capsys.readouterr()
+    finally:
+        _reset()
+    assert "could not reach nebo daemon" in captured.err
+    assert "connected run" not in captured.out
+    match = re.search(
+        r"nebo: run \(run_id=([0-9a-fA-F]{12})\) is not connected to "
+        rf"http://127\.0\.0\.1:{port} — retrying in the background",
+        captured.out,
+    )
+    assert match, repr(captured.out)

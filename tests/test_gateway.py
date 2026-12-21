@@ -399,7 +399,9 @@ async def test_unknown_project_returns_404_with_the_live_ones():
     async with running_gateway() as gw, project("alpha-aaaa", KEY_A):
         status, _, body = parse(await roundtrip(gw.port, get("/p/nope-0000/runs")))
     assert status == 404
-    assert json.loads(body) == {"error": "unknown_project", "projects": ["alpha-aaaa"]}
+    assert json.loads(body) == {
+        "nebo_gateway": True, "error": "unknown_project", "projects": ["alpha-aaaa"],
+    }
 
 
 @pytest.mark.asyncio
@@ -547,3 +549,25 @@ def test_gateway_module_stays_light():
         "assert not bad, bad\n"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+@pytest.mark.asyncio
+async def test_every_json_reply_identifies_the_gateway():
+    """The SDK and CLI tell "this is the gateway" from "the daemon said no"
+    by this marker, so every reply the gateway itself produces carries it."""
+    reg = Registration.acquire(Entry(
+        key=KEY_A, name="slow-aaaa", workspace="/w", pid=os.getpid(),
+        socket=str(registry.socket_path(KEY_A)),
+    ))
+    try:
+        async with running_gateway() as gw:
+            replies = [
+                await roundtrip(gw.port, get("/health")),             # not routed
+                await roundtrip(gw.port, get("/p/nope-0000/health")),  # no such project
+                await roundtrip(gw.port, get("/p/slow-aaaa/health")),  # daemon unreachable
+                await roundtrip(gw.port, get("/_nebo/gateway")),
+            ]
+    finally:
+        reg.release()
+    assert [parse(r)[0] for r in replies] == [404, 404, 502, 200]
+    assert all(json.loads(parse(r)[2])["nebo_gateway"] is True for r in replies)

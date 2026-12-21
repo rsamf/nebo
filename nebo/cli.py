@@ -74,6 +74,45 @@ def _daemon_command(bind_args: list[str], log_level: str = "info") -> list[str]:
     ]
 
 
+def _socket_ui_line(project: str, no_gateway: bool) -> str:
+    """The `UI:` line for a socket-mode daemon — making sure the URL it
+    prints is actually being served. The gateway exits a minute after the
+    last daemon it saw and a daemon may have been started with
+    --no-gateway, so the URL is only printed once a gateway is known up."""
+    if no_gateway:
+        return (
+            "  UI: no gateway started — run `nebo gateway` to open "
+            f"/p/{project}/ in a browser"
+        )
+    from nebo.server import gateway as _gateway
+
+    ok, detail = _gateway.ensure_gateway()
+    if ok:
+        return f"  UI: {detail}/p/{project}/"
+    # The daemon is still fully usable from the CLI/MCP over its socket;
+    # only the browser entry point is missing.
+    return (
+        f"  UI: gateway unavailable ({detail}) — run "
+        f"`nebo gateway --port <free port>` to open /p/{project}/"
+    )
+
+
+def _log_tail(path: Path, lines: int = 5) -> str:
+    """The part of a daemon's startup log worth showing inline: the
+    exception line when it died with a traceback (the frames stay in the
+    log file), otherwise its last few lines."""
+    try:
+        text = path.read_text(errors="replace").strip()
+    except OSError:
+        return ""
+    rows = [row for row in text.splitlines() if row.strip()]
+    if not rows:
+        return ""
+    if any(row.startswith("Traceback (most recent call last)") for row in rows):
+        return rows[-1].strip()
+    return "\n".join(rows[-lines:])
+
+
 def cmd_serve(args: argparse.Namespace) -> None:
     """Start the persistent daemon server.
 
@@ -120,7 +159,10 @@ def cmd_serve(args: argparse.Namespace) -> None:
     if holder is not None:
         print(f"Nebo daemon already running for this workspace (PID {holder.pid})")
         print(f"  workspace: {holder.workspace}")
-        print(f"  UI: {holder.ui_url}")
+        if holder.socket:
+            print(_socket_ui_line(holder.name, getattr(args, "no_gateway", False)))
+        else:
+            print(f"  UI: {holder.ui_url}")
         print("  Stop it with `nebo stop`.")
         return
 
@@ -263,24 +305,7 @@ def cmd_serve(args: argparse.Namespace) -> None:
         os.environ["NEBO_SOCKET"] = sock
         os.environ.pop("NEBO_DAEMON_PORT", None)
         os.environ.pop("NEBO_DAEMON_HOST", None)
-        if getattr(args, "no_gateway", False):
-            ui_line = (
-                "  UI: no gateway started — run `nebo gateway` to open "
-                f"/p/{ws_name}/ in a browser"
-            )
-        else:
-            from nebo.server import gateway as _gateway
-
-            ok, detail = _gateway.ensure_gateway()
-            if ok:
-                ui_line = f"  UI: {detail}/p/{ws_name}/"
-            else:
-                # The daemon is still fully usable from the CLI/MCP over its
-                # socket; only the browser entry point is missing.
-                ui_line = (
-                    f"  UI: gateway unavailable ({detail}) — run "
-                    f"`nebo gateway --port <free port>` to open /p/{ws_name}/"
-                )
+        ui_line = _socket_ui_line(ws_name, getattr(args, "no_gateway", False))
 
     # Say what the daemon is serving and, for an archive, that it only reads
     # it — otherwise the first refused `nebo groups add` is a surprise.
@@ -296,13 +321,18 @@ def cmd_serve(args: argparse.Namespace) -> None:
         # Background mode. Every NEBO_* var (logdir, mode, cache, auth,
         # registration) was written to os.environ above; the child inherits.
         cmd = _daemon_command(bind_args, log_level="warning")
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-            env=os.environ.copy(),
-        )
+        # The daemon's output goes to a per-workspace log (truncated on each
+        # start) rather than /dev/null, so a failed start can say why.
+        log_path = registry.daemons_dir() / f"{ws_key}.log"
+        with open(log_path, "wb") as log:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+                env=os.environ.copy(),
+            )
 
         # Up = registered (lifespan ran) AND answering (socket bound).
         for _ in range(100):
@@ -317,7 +347,7 @@ def cmd_serve(args: argparse.Namespace) -> None:
                     proc.terminate()
                 print(f"Nebo daemon already running for this workspace (PID {entry.pid})")
                 print(f"  workspace: {entry.workspace}")
-                print(f"  UI: {entry.ui_url}")
+                print(ui_line)
                 return
             if entry is not None and _daemon_answers(entry.address):
                 print(f"Nebo daemon started for {where} (PID {proc.pid})")
@@ -325,17 +355,23 @@ def cmd_serve(args: argparse.Namespace) -> None:
                 print(ui_line)
                 return
             if proc.poll() is not None:
+                tail = _log_tail(log_path)
                 print(
-                    f"Nebo daemon failed to start (exit code {proc.returncode}). "
-                    "Run `nebo serve` without -d to see why.",
+                    f"Nebo daemon failed to start (exit code {proc.returncode})"
+                    + (":" if tail else "."),
                     file=sys.stderr,
                 )
+                if tail:
+                    for line in tail.splitlines():
+                        print(f"  {line}", file=sys.stderr)
+                print(f"  Full log: {log_path}", file=sys.stderr)
                 sys.exit(1)
             time.sleep(0.1)
 
         print(f"Nebo daemon started (PID {proc.pid}), but health check pending...")
         print(workspace_line)
         print(ui_line)
+        print(f"  log: {log_path}")
     else:
         # Foreground mode
         print(f"Starting Nebo daemon for {where}...")
@@ -443,6 +479,11 @@ def cmd_status(args: argparse.Namespace) -> None:
         print("Nebo daemon is not running for this workspace.")
         print(f"  {e}")
         return
+    except client.NotADaemonError as e:
+        # Not inside a project, and the default port is the gateway: say
+        # that, rather than "not running" while daemons are in fact up.
+        print(str(e))
+        return
     except Exception:
         print("Nebo daemon is not running.")
         return
@@ -520,7 +561,9 @@ def cmd_stop(args: argparse.Namespace) -> None:
                 "  Use --workspace PATH to name one, or --all to stop every daemon."
             )
             return
-        entry = registry.lookup(workspace_key(workspace))
+        from nebo import client
+
+        workspace, entry = client.find_daemon(workspace)
         if entry is None:
             print(f"Nebo daemon is not running for {workspace}.")
             return
@@ -1537,11 +1580,69 @@ def _groups_doc(args, client, conn) -> None:
         print(f"deleted {args.path}/{args.name}")
 
 
-def main() -> None:
-    """Main CLI entry point."""
-    parser = argparse.ArgumentParser(
+_DESCRIPTION = "Nebo - Multi-modal logging for Python"
+
+# How `nebo --help` lists the commands: grouped under headings, in this
+# order. Every registered subcommand must appear in exactly one group or in
+# _HIDDEN_COMMANDS — `_apply_grouped_help` raises on a grouped name that
+# isn't registered, and tests/test_cli.py fails on a registered one that
+# isn't placed, so a new command can't silently go missing from the help.
+_COMMAND_GROUPS: list[tuple[str, list[str]]] = [
+    ("Daemon", ["serve", "stop", "status", "projects", "gateway", "cache"]),
+    ("Runs", ["runs", "tree", "groups", "load", "alerts"]),
+    ("Run data", [
+        "graph", "loggables", "describe", "metrics", "text", "images",
+        "audio", "actions",
+    ]),
+    ("Agents and deployment", ["mcp", "skills", "deploy"]),
+]
+# Registered and runnable, but plumbing rather than something to type:
+# `mcp-stdio` is the transport the config printed by `nebo mcp` launches.
+_HIDDEN_COMMANDS: set[str] = {"mcp-stdio"}
+
+
+def _apply_grouped_help(parser: argparse.ArgumentParser, subparsers) -> None:
+    """Replace argparse's flat `{a,b,c,...}` command list with grouped
+    headings. The one-line help of each command still comes from its own
+    `add_parser(help=...)`, so there is a single place to edit it."""
+    helps = {action.dest: (action.help or "") for action in subparsers._choices_actions}
+    width = max(len(name) for _, names in _COMMAND_GROUPS for name in names) + 2
+    lines = [_DESCRIPTION]
+    for heading, names in _COMMAND_GROUPS:
+        lines += ["", f"{heading}:"]
+        lines += [f"  {name:<{width}}{helps[name]}" for name in names]
+    parser.description = "\n".join(lines)
+
+
+class _TopLevelParser(argparse.ArgumentParser):
+    """The `nebo` parser itself: a mistyped command gets a one-line answer
+    with the nearest real command, not argparse's wall of every choice."""
+
+    def error(self, message: str) -> None:
+        import difflib
+        import re
+
+        match = re.search(r"argument <command>: invalid choice: '([^']*)'", message)
+        if match:
+            bad = match.group(1)
+            public = [name for _, names in _COMMAND_GROUPS for name in names]
+            close = difflib.get_close_matches(bad, public, n=1)
+            hint = f" — did you mean '{close[0]}'?" if close else ""
+            message = (
+                f"unknown command '{bad}'{hint}\n"
+                "Run `nebo --help` to see the commands."
+            )
+        super().error(message)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    """Build the full `nebo` argument parser."""
+    parser = _TopLevelParser(
         prog="nebo",
-        description="Nebo - Multi-modal logging for Python",
+        usage="nebo [-h] [-v] <command> [options]",
+        description=_DESCRIPTION,
+        epilog="Run `nebo <command> --help` for a command's options.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "-v", "--version",
@@ -1550,7 +1651,16 @@ def main() -> None:
         help="Show the nebo version and exit",
     )
     parser.add_argument("--port", type=int, default=None, help=argparse.SUPPRESS)
-    subparsers = parser.add_subparsers(dest="command")
+    # help=SUPPRESS drops argparse's own flat listing; _apply_grouped_help
+    # (at the end of this function) puts the grouped one in its place.
+    # prog= is explicit because argparse otherwise derives each subcommand's
+    # usage prefix from our custom usage string ("nebo [-h] [-v] <command>
+    # [options] stop ..."). parser_class keeps the subcommands on the stock
+    # parser — the unknown-command message above is for the top level only.
+    subparsers = parser.add_subparsers(
+        dest="command", metavar="<command>", help=argparse.SUPPRESS,
+        prog="nebo", parser_class=argparse.ArgumentParser,
+    )
 
     # serve
     p_serve = subparsers.add_parser("serve", help="Start the persistent daemon server")
@@ -1990,6 +2100,13 @@ def main() -> None:
     p_deploy.add_argument("--write", choices=["public", "private"], default="private", help="Write access mode (default: private — token required to push events / control runs).")
     p_deploy.add_argument("--no-wait", dest="wait", action="store_false", default=True, help="Return as soon as files are uploaded; don't wait for the Space rebuild to finish.")
 
+    _apply_grouped_help(parser, subparsers)
+    return parser
+
+
+def main() -> None:
+    """Main CLI entry point."""
+    parser = _build_parser()
     args = parser.parse_args()
 
     commands = {
@@ -2029,12 +2146,12 @@ def main() -> None:
     # malformed query params (422). URLError covers daemon-not-running.
     import urllib.error
 
-    from nebo.client import NoDaemonError
+    from nebo.client import NoDaemonError, NotADaemonError
     from nebo.core.registry import RegistryError
 
     try:
         handler(args)
-    except (NoDaemonError, RegistryError) as e:
+    except (NoDaemonError, NotADaemonError, RegistryError) as e:
         print(str(e), file=sys.stderr)
         sys.exit(1)
     except urllib.error.HTTPError as e:

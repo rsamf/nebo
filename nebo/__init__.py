@@ -19,7 +19,7 @@ import logging as _stdlib_logging
 from typing import Any, Literal, Optional, TypeVar
 
 from nebo.core.decorators import fn
-from nebo.core.client import DaemonLocalOnlyError
+from nebo.core.client import DaemonLocalOnlyError, NotADaemonError
 from nebo.core.tracker import track
 from nebo.core.config import log_cfg
 from nebo.core.state import get_state
@@ -219,7 +219,7 @@ def init(
             # A local-only daemon is a hard misconfiguration — surface it at
             # init() rather than silently buffering events that never land.
             if transport._policy_error:
-                raise DaemonLocalOnlyError(transport._policy_error)
+                raise transport._policy_exc(transport._policy_error)
             print(
                 f"warning: could not reach nebo daemon at {dest}. "
                 "events will be buffered locally and dropped on exit.",
@@ -313,7 +313,7 @@ def _create_run_transport(
             )
             if not transport.connect():
                 if transport._policy_error:
-                    raise DaemonLocalOnlyError(transport._policy_error)
+                    raise transport._policy_exc(transport._policy_error)
                 print(
                     f"warning: could not reach nebo daemon at {dest}. "
                     "events will be buffered locally and dropped on exit.",
@@ -374,6 +374,13 @@ def _create_run_transport(
     if not quiet:
         if mode is Mode.FILE:
             print(f"nebo: writing run (run_id={run_id}) to {banner_endpoint}")
+        elif transport is not None and not transport.is_connected():
+            # The "could not reach" warning was just printed; don't follow
+            # it with "connected". The flush loop keeps retrying.
+            print(
+                f"nebo: run (run_id={run_id}) is not connected to "
+                f"{banner_endpoint} — retrying in the background"
+            )
         else:
             print(f"nebo: connected run (run_id={run_id}) to {banner_endpoint}")
 
@@ -685,4 +692,5 @@ __all__ = [
     "start_run",
     "get_state",
     "DaemonLocalOnlyError",
+    "NotADaemonError",
 ]

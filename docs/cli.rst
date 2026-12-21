@@ -49,9 +49,10 @@ never falls back to whatever happens to be listening on port 7861.
 
 .. option:: --workspace <dir-or-uri>
 
-    The workspace whose daemon to use — a ``.nebo`` directory or an
-    ``hf://`` URI. Default: ``NEBO_WORKSPACE`` env, else the nearest
-    ``.nebo/`` at or above the current directory.
+    The workspace whose daemon to use — a ``.nebo`` directory (the
+    project directory containing it works too) or an ``hf://`` URI.
+    Default: ``NEBO_WORKSPACE`` env, else the nearest ``.nebo/`` at or
+    above the current directory.
 
 .. option:: --api-token <token>
 
@@ -116,7 +117,9 @@ Starting a daemon for a workspace that already has one is not an error:
 
 .. option:: --daemon, -d
 
-    Run in the background.
+    Run in the background. The daemon's output goes to
+    ``~/.nebo/daemons/<key>.log``; if it fails to start, ``nebo serve``
+    prints the error and the path to that log.
 
 .. option:: --logdir <dir-or-uri>
 

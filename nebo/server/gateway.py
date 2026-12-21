@@ -233,7 +233,10 @@ class Gateway:
                 pass
 
     async def _json(self, reader, writer, status: int, payload: dict, **kw: Any) -> None:
-        await self._reply(reader, writer, status, json.dumps(payload).encode("utf-8"), **kw)
+        # `nebo_gateway` is how the SDK and CLI tell "you reached the
+        # gateway" from "the daemon said no" — see nebo.core.client.
+        body = json.dumps({"nebo_gateway": True, **payload}).encode("utf-8")
+        await self._reply(reader, writer, status, body, **kw)
 
     def _find(self, name: str) -> Optional[registry.Entry]:
         key = self._names.get(name)
@@ -291,7 +294,6 @@ class Gateway:
             return
         if path == IDENTITY_PATH:
             await self._json(reader, writer, 200, {
-                "nebo_gateway": True,
                 "version": _version(),
                 "pid": os.getpid(),
                 "projects": [e.name for e in registry.list_live()],

@@ -123,3 +123,20 @@ def capturing_client():
     finally:
         get_state()._transport = None
         SessionState.reset_singleton()
+
+
+def gateway_refusal(error: str = "not_found", **extra):
+    """A `urllib.request.urlopen` stand-in that answers every request the
+    way the nebo gateway answers a path it doesn't route: an HTTP 404 whose
+    JSON body carries `nebo_gateway: true`."""
+    import io
+    import json
+    import urllib.error
+
+    body = json.dumps({"nebo_gateway": True, "error": error, **extra}).encode()
+
+    def _open(req, timeout=None):
+        url = req if isinstance(req, str) else req.full_url
+        raise urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(body))
+
+    return _open

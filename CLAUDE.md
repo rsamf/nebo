@@ -264,6 +264,23 @@ key, three consumers (cache db, registry, discovery). Don't invent a second.
   URLs, the WebSocket and copied embed links must all go through it. Behind
   the gateway all projects share localStorage, so the API token is keyed by
   mount path; layout keys are deliberately shared.
+- **The gateway is not a daemon, and says so.** Every JSON reply the gateway
+  itself produces carries `"nebo_gateway": true`. `gateway_reply()`
+  (`nebo/core/client.py`) is the one detector: `NetworkTransport.connect()`
+  treats it as fatal and `nb.init()` raises `nb.NotADaemonError` (pointing at
+  `daemon://`) instead of "could not reach… / connected run"; `nebo/client.py:
+  _open` — the single choke point for CLI/MCP requests — raises the same
+  error instead of "daemon returned HTTP 404" + raw JSON. Outside a project
+  the default address *is* the gateway, so this is the common case. Keep the
+  marker on any new gateway reply. `_open` re-wraps other `HTTPError`s
+  because reading the body to look for the marker consumes it.
+- **`--workspace` takes a project directory too** (`client.find_daemon`):
+  if nothing serves the path as given and it isn't a `.nebo`, `<path>/.nebo`
+  is tried and is the workspace named in errors. An exact match always wins.
+- **`nebo serve -d` logs to `<daemons dir>/<key>.log`** (truncated per
+  start); a failed start prints the daemon's own error line and the log path.
+- **`nebo --help` is grouped** by `_COMMAND_GROUPS` in `cli.py`; a registered
+  command must be in a group or in `_HIDDEN_COMMANDS` (tests enforce it).
 - **`--idle-timeout`** (`idle_expired` in `daemon.py`): nothing in flight
   (`state.inflight` requests + open WebSockets — a `nebo runs wait` long-poll
   must hold the daemon up, since a daemon that SIGTERMs itself under one stops

@@ -21,6 +21,7 @@ daemon may be listening.
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
 import re
@@ -31,6 +32,7 @@ import urllib.request
 from typing import Any, Optional
 
 
+from nebo.core.client import NotADaemonError, _running_projects, gateway_reply
 from nebo.core.unixhttp import is_unix_url, urlopen as _urlopen
 
 DEFAULT_PORT = 7861
@@ -63,17 +65,86 @@ def _default_port_serves(key: str) -> bool:
     return isinstance(body, dict) and body.get("workspace_key") == key
 
 
-def _workspace_url(workspace: str) -> str:
+def find_daemon(workspace: str) -> tuple[str, Any]:
+    """``(workspace, live registry entry or None)`` for what the user named.
+
+    A workspace is a ``.nebo`` directory, but ``--workspace ~/proj`` is the
+    natural thing to type. So when nothing serves the path as given and it
+    isn't itself a ``.nebo``, ``<path>/.nebo`` is tried too — and is the
+    workspace reported back, so errors name the real one. An exact match
+    always wins: ``nebo serve --logdir /data/runs`` makes ``/data/runs`` the
+    workspace whatever it contains.
+    """
+    from pathlib import Path
+
     from nebo.core import registry
+    from nebo.server.workspace import (
+        is_remote_uri,
+        normalize_workspace,
+        workspace_key,
+    )
+
+    entry = registry.lookup(workspace_key(workspace))
+    if entry is not None or is_remote_uri(workspace):
+        return workspace, entry
+    path = Path(workspace)
+    if path.name != ".nebo" and (path / ".nebo").is_dir():
+        nested = normalize_workspace(path / ".nebo")
+        return nested, registry.lookup(workspace_key(nested))
+    return workspace, None
+
+
+def _workspace_url(workspace: str) -> str:
     from nebo.server.workspace import workspace_key
 
-    key = workspace_key(workspace)
-    entry = registry.lookup(key)
+    workspace, entry = find_daemon(workspace)
     if entry is not None:
         return entry.address
-    if _default_port_serves(key):
+    if _default_port_serves(workspace_key(workspace)):
         return _DEFAULT_URL
     raise NoDaemonError(workspace)
+
+
+def _gateway_message(url: str, reply: dict) -> str:
+    parts = urllib.parse.urlsplit(url)
+    base = f"{parts.scheme}://{parts.netloc}"
+    if reply.get("error") == "unknown_project":
+        return (
+            f"the nebo gateway at {base} has no running project by that name "
+            f"(running: {_running_projects(reply)}).\n"
+            "  Start it with `nebo serve` in that project, or run `nebo "
+            "projects` to see what is running."
+        )
+    return (
+        f"{base} is the nebo gateway, not a daemon — no project was selected.\n"
+        "  Run this from inside a project (a directory with .nebo/), pass "
+        "--workspace PATH,\n"
+        "  or run `nebo projects` to see what is running."
+    )
+
+
+def _open(req: urllib.request.Request, timeout: float):
+    """`urlopen` for a daemon request, with one translation: a reply from the
+    gateway itself becomes `NotADaemonError`.
+
+    Outside any project the default address is port 7861 — the gateway —
+    whose 404 would otherwise surface as "daemon returned HTTP 404" plus raw
+    JSON. Every other HTTP error passes through with its body intact (it was
+    read to look for the marker, so it is re-wrapped).
+    """
+    try:
+        return _urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read()
+        except Exception:
+            body = b""
+        reply = gateway_reply(body)
+        if reply is not None:
+            raise NotADaemonError(_gateway_message(req.full_url, reply)) from None
+        raise urllib.error.HTTPError(
+            e.url, e.code, e.msg, e.hdrs, io.BytesIO(body)
+        ) from None
 
 
 def _resolve_url(
@@ -127,7 +198,7 @@ def _get(
     req = urllib.request.Request(full_url, method="GET")
     if token:
         req.add_header("X-Nebo-Token", token)
-    with _urlopen(req, timeout=timeout) as resp:
+    with _open(req, timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -149,7 +220,7 @@ def _post(
     req.add_header("Content-Type", "application/json")
     if token:
         req.add_header("X-Nebo-Token", token)
-    with _urlopen(req, timeout=timeout) as resp:
+    with _open(req, timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -330,7 +401,7 @@ def get_media(
     req = urllib.request.Request(f"{base}{path}", method="GET")
     if token:
         req.add_header("X-Nebo-Token", token)
-    with _urlopen(req, timeout=timeout) as resp:
+    with _open(req, timeout) as resp:
         ctype = resp.headers.get("Content-Type", "application/octet-stream")
         return resp.read(), ctype
 
@@ -445,7 +516,7 @@ def _request_json(
         req.add_header("Content-Type", "application/json")
     if token:
         req.add_header("X-Nebo-Token", token)
-    with _urlopen(req, timeout=timeout) as resp:
+    with _open(req, timeout) as resp:
         raw = resp.read().decode("utf-8")
         return json.loads(raw) if raw else {}
 
@@ -499,7 +570,7 @@ def _raw(
     if token:
         req.add_header("X-Nebo-Token", token)
     try:
-        with _urlopen(req, timeout=timeout) as resp:
+        with _open(req, timeout) as resp:
             return resp.status, resp.read().decode("utf-8")
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode("utf-8")
