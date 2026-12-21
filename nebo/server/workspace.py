@@ -233,6 +233,90 @@ def normalize_workspace(value: Optional[object]) -> str:
     return str(Path(str(value)).resolve())
 
 
+def workspace_key(value: Optional[object]) -> str:
+    """Short, stable identity of a workspace: ``sha1(normalized)[:16]``.
+
+    One identity, three consumers — the cache db path, the daemon registry
+    (socket + lock files), and client discovery — so they can never disagree
+    about which daemon owns a logdir.
+    """
+    import hashlib
+
+    key = normalize_workspace(value)
+    return hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
+
+
+def _state_dirs() -> set[Path]:
+    """Directories named ``.nebo`` that are nebo's own state, not a workspace."""
+    dirs = {Path.home() / ".nebo"}
+    daemons = os.environ.get("NEBO_DAEMONS_DIR")
+    if daemons:
+        dirs.add(Path(daemons).parent)
+    resolved = set()
+    for d in dirs:
+        try:
+            resolved.add(d.resolve())
+        except OSError:
+            resolved.add(d)
+    return resolved
+
+
+def find_workspace(start: Optional[Path | str] = None) -> Optional[str]:
+    """The workspace that owns ``start`` (default: the cwd), or ``None``.
+
+    Walks upward to the nearest directory containing a ``.nebo/`` directory —
+    the rule that lets a command run from any subdirectory of a project reach
+    that project's daemon. ``~/.nebo`` holds nebo's own state (cache, daemon
+    registry) and is never a workspace, or every directory under ``$HOME``
+    would resolve to it. ``NEBO_NO_DISCOVERY=1`` turns the walk off for
+    headless contexts (tests, CI, embedders).
+    """
+    if os.environ.get("NEBO_NO_DISCOVERY"):
+        return None
+    try:
+        here = Path(start if start is not None else Path.cwd()).resolve()
+    except OSError:
+        return None
+    skip = _state_dirs()
+    for directory in (here, *here.parents):
+        candidate = directory / ".nebo"
+        try:
+            if candidate.is_dir() and candidate.resolve() not in skip:
+                return normalize_workspace(candidate)
+        except OSError:
+            continue
+    return None
+
+
+def resolve_workspace(explicit: Optional[str] = None) -> Optional[str]:
+    """Which workspace a CLI/MCP call is about: explicit → env → cwd."""
+    value = explicit or os.environ.get("NEBO_WORKSPACE")
+    if value:
+        return normalize_workspace(value)
+    return find_workspace()
+
+
+_PROJECT_SLUG_MAX = 32
+
+
+def project_name(workspace: str, key: str) -> str:
+    """Human-readable, URL-safe project label: ``<slug>-<key[:4]>``.
+
+    The key suffix is unconditional so a project's gateway URL never depends
+    on which same-named project happened to start first.
+    """
+    import re
+
+    if is_remote_uri(workspace):
+        source = parse_hf_uri(workspace).repo_id.rsplit("/", 1)[-1]
+    else:
+        path = Path(workspace)
+        source = path.parent.name if path.name == ".nebo" else path.name
+    slug = re.sub(r"[^a-z0-9]+", "-", source.lower()).strip("-")
+    slug = slug[:_PROJECT_SLUG_MAX].strip("-") or "nebo"
+    return f"{slug}-{key[:4]}"
+
+
 # ---------------------------------------------------------------------------
 # The seam
 # ---------------------------------------------------------------------------

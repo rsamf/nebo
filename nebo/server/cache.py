@@ -44,7 +44,11 @@ from pathlib import Path
 from typing import Any, Optional
 
 from nebo.server.decimate import keep_indices
-from nebo.server.workspace import normalize_workspace, read_frame_bytes
+from nebo.server.workspace import (
+    normalize_workspace,
+    read_frame_bytes,
+    workspace_key,
+)
 
 try:
     import fcntl
@@ -144,9 +148,7 @@ def resolve_cache_path(logdir: Optional[Path | str]) -> Path:
     logdir, the canonical URI for a bucket. `RunCache` must derive its stored
     `meta.logdir` the same way or `_meta_matches` drops the whole database.
     """
-    key = normalize_workspace(logdir)
-    digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
-    return Path.home() / ".nebo" / "cache" / f"{digest}.db"
+    return Path.home() / ".nebo" / "cache" / f"{workspace_key(logdir)}.db"
 
 
 class CacheLockedError(RuntimeError):
