@@ -27,10 +27,11 @@ from nebo.server.workspace import (
     WorkspaceError,
     is_remote_uri,
     normalize_workspace,
+    project_name,
+    resolve_workspace,
+    workspace_key,
 )
 
-_PID_DIR = Path.home() / ".nebo"
-_PID_FILE = _PID_DIR / "server.pid"
 
 
 def _get_version() -> str:
@@ -48,33 +49,13 @@ def _get_version() -> str:
 _REMOTE_DEFAULT = object()
 
 
-def _write_pid(pid: int) -> None:
-    _PID_DIR.mkdir(parents=True, exist_ok=True)
-    _PID_FILE.write_text(str(pid))
-
-
-def _read_pid() -> int | None:
-    try:
-        if _PID_FILE.exists():
-            return int(_PID_FILE.read_text().strip())
-    except (ValueError, OSError):
-        pass
-    return None
-
-
-def _remove_pid() -> None:
-    try:
-        _PID_FILE.unlink(missing_ok=True)
-    except OSError:
-        pass
-
-
-def _is_alive(port: int) -> bool:
-    from urllib.request import urlopen
+def _daemon_answers(address: str) -> bool:
+    """Whether a daemon at ``address`` (http:// or unix://) answers /health."""
+    from nebo import client
 
     try:
-        with urlopen(f"http://localhost:{port}/health", timeout=2.0) as resp:
-            return resp.status == 200
+        client.get_health(url=address, timeout=2.0)
+        return True
     except Exception:
         return False
 
@@ -88,13 +69,22 @@ def _process_alive(pid: int) -> bool:
 
 
 def cmd_serve(args: argparse.Namespace) -> None:
-    """Start the persistent daemon server."""
-    port = args.port
-    host = args.host
+    """Start the persistent daemon server.
 
-    if _is_alive(port):
-        print(f"Nebo daemon is already running on {host}:{port}")
-        return
+    Two shapes. **Socket mode** (the default): the daemon listens on a Unix
+    socket under ~/.nebo/daemons/, so any number of projects run side by
+    side with no port to pick, and the gateway on port 7861 fronts them for
+    browsers. **Direct mode** (`--port` and/or `--host`): the daemon binds
+    TCP itself and serves its own UI at the root — the shape containers and
+    Spaces use, and the fallback where Unix sockets aren't available.
+    """
+    from nebo.core import registry
+
+    direct = (
+        args.port is not None or args.host is not None or registry.fcntl is None
+    )
+    host = args.host or "localhost"
+    port = args.port if args.port is not None else 7861
 
     # --no-store and --store-dir were removed; emit a clear error if someone
     # still passes them (they'd be caught by argparse as unknown args, but
@@ -106,12 +96,27 @@ def cmd_serve(args: argparse.Namespace) -> None:
     # only turns off the directory watcher; it no longer nulls the logdir.
     # It may be a local directory or an hf:// bucket URI; normalize_workspace
     # canonicalizes both without ever Path.resolve()-ing a URI.
+    # No --logdir: serve the workspace that owns the cwd (NEBO_WORKSPACE, or
+    # the nearest .nebo/ upward — the same rule the CLI uses to find its
+    # daemon), creating ./.nebo for a project that has none yet.
     try:
-        logdir_key = normalize_workspace(args.logdir)
+        logdir_key = resolve_workspace(args.logdir) or normalize_workspace(".nebo")
     except WorkspaceError as e:
         print(f"nebo serve: {e}", file=sys.stderr)
         sys.exit(2)
     logdir_remote = is_remote_uri(logdir_key)
+    ws_key = workspace_key(logdir_key)
+    ws_name = project_name(logdir_key, ws_key)
+
+    # The refusal is scoped to THIS workspace. Another project's daemon —
+    # whatever port or socket it holds — is none of our business.
+    holder = registry.lookup(ws_key)
+    if holder is not None:
+        print(f"Nebo daemon already running for this workspace (PID {holder.pid})")
+        print(f"  workspace: {holder.workspace}")
+        print(f"  UI: {holder.ui_url}")
+        print("  Stop it with `nebo stop`.")
+        return
 
     remote = getattr(args, "remote", None)
     ephemeral = getattr(args, "remote_ephemeral", False)
@@ -219,66 +224,123 @@ def cmd_serve(args: argparse.Namespace) -> None:
     if getattr(args, "cache_retention_days", None):
         os.environ["NEBO_CACHE_RETENTION_DAYS"] = str(args.cache_retention_days)
 
+    if getattr(args, "idle_timeout", None):
+        os.environ["NEBO_IDLE_TIMEOUT"] = str(args.idle_timeout)
+
+    # How the daemon is reached. The daemon process itself claims the
+    # workspace in the registry (NEBO_REGISTER) — it has to be the one
+    # holding the lock, and it must take it before binding.
+    os.environ["NEBO_REGISTER"] = "1"
+    sock = None
+    if direct:
+        from nebo.server.gateway import _port_in_use
+
+        if _port_in_use(port):
+            print(
+                f"nebo serve: port {port} is already in use.\n"
+                "  Pick another with --port, or drop --port/--host to run on a "
+                "socket behind the gateway (no port needed).",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        os.environ["NEBO_DAEMON_PORT"] = str(port)
+        os.environ["NEBO_DAEMON_HOST"] = host
+        os.environ.pop("NEBO_SOCKET", None)
+        shown_host = "localhost" if host in ("0.0.0.0", "::") else host
+        ui_line = f"  UI: http://{shown_host}:{port}/"
+    else:
+        try:
+            sock = str(registry.socket_path(ws_key))
+        except registry.RegistryError as e:
+            print(f"nebo serve: {e}", file=sys.stderr)
+            sys.exit(2)
+        os.environ["NEBO_SOCKET"] = sock
+        os.environ.pop("NEBO_DAEMON_PORT", None)
+        os.environ.pop("NEBO_DAEMON_HOST", None)
+        if getattr(args, "no_gateway", False):
+            ui_line = (
+                "  UI: no gateway started — run `nebo gateway` to open "
+                f"/p/{ws_name}/ in a browser"
+            )
+        else:
+            from nebo.server import gateway as _gateway
+
+            ok, detail = _gateway.ensure_gateway()
+            if ok:
+                ui_line = f"  UI: {detail}/p/{ws_name}/"
+            else:
+                # The daemon is still fully usable from the CLI/MCP over its
+                # socket; only the browser entry point is missing.
+                ui_line = (
+                    f"  UI: gateway unavailable ({detail}) — run "
+                    f"`nebo gateway --port <free port>` to open /p/{ws_name}/"
+                )
+
     # Say what the daemon is serving and, for an archive, that it only reads
     # it — otherwise the first refused `nebo groups add` is a surprise.
     workspace_line = (
         f"  workspace: {logdir_key}"
         + (" (read-only archive)" if logdir_remote else "")
     )
+    where = f"{host}:{port}" if direct else f"project {ws_name}"
+    bind_args = ["--host", host, "--port", str(port)] if direct else ["--uds", sock]
+    bind_kwargs = {"host": host, "port": port} if direct else {"uds": sock}
 
     if args.daemon:
-        # Background mode
+        # Background mode. Every NEBO_* var (logdir, mode, cache, auth,
+        # registration) was written to os.environ above; the child inherits.
         cmd = [
             sys.executable, "-m", "uvicorn",
             "nebo.server.daemon:create_daemon_app",
             "--factory",
-            "--host", host,
-            "--port", str(port),
+            *bind_args,
             "--log-level", "warning",
         ]
-        # Every NEBO_* var (logdir, mode, cache, auth) was already written to
-        # os.environ above, so the child inherits them via the copy.
-        env = os.environ.copy()
-        env["NEBO_DAEMON_PORT"] = str(port)
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
-            env=env,
+            env=os.environ.copy(),
         )
-        _write_pid(proc.pid)
 
-        # Wait for server to come up
-        for _ in range(50):
-            if _is_alive(port):
-                print(f"Nebo daemon started on {host}:{port} (PID {proc.pid})")
+        # Up = registered (lifespan ran) AND answering (socket bound).
+        for _ in range(100):
+            entry = registry.lookup(ws_key)
+            if entry is not None and _daemon_answers(entry.address):
+                print(f"Nebo daemon started for {where} (PID {proc.pid})")
                 print(workspace_line)
+                print(ui_line)
                 return
+            if proc.poll() is not None:
+                print(
+                    f"Nebo daemon failed to start (exit code {proc.returncode}). "
+                    "Run `nebo serve` without -d to see why.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
             time.sleep(0.1)
 
         print(f"Nebo daemon started (PID {proc.pid}), but health check pending...")
         print(workspace_line)
+        print(ui_line)
     else:
         # Foreground mode
-        _write_pid(os.getpid())
-        os.environ["NEBO_DAEMON_PORT"] = str(port)
-        print(f"Starting Nebo daemon on {host}:{port}...")
+        print(f"Starting Nebo daemon for {where}...")
         print(workspace_line)
+        print(ui_line)
         print("Press Ctrl+C to stop.\n")
         import uvicorn
         try:
             uvicorn.run(
                 "nebo.server.daemon:create_daemon_app",
                 factory=True,
-                host=host,
-                port=port,
                 log_level="info",
+                **bind_kwargs,
             )
         except KeyboardInterrupt:
             pass
         finally:
-            _remove_pid()
             print("\nNebo daemon stopped.")
 
 
@@ -371,27 +433,38 @@ def cmd_status(args: argparse.Namespace) -> None:
     conn = _conn_kwargs(args)
     try:
         runs = client.get_run_history(**conn)
+    except client.NoDaemonError as e:
+        print("Nebo daemon is not running for this workspace.")
+        print(f"  {e}")
+        return
     except Exception:
         print("Nebo daemon is not running.")
-        pid = _read_pid()
-        if pid:
-            print(f"  Stale PID file found: {pid}")
         return
 
     try:
-        mode = client.get_health(**conn).get("mode")
+        info = client.daemon_info(**conn)
     except Exception:
-        mode = None
+        info = {}
 
     if args.json:
-        print(json.dumps(
-            {"daemon": "running", "mode": mode, "runs": runs.get("runs", [])}
-        ))
+        print(json.dumps({
+            "daemon": "running",
+            "mode": info.get("mode"),
+            "project": info.get("project"),
+            "workspace": info.get("workspace"),
+            "address": info.get("address"),
+            "ui_url": info.get("ui_url"),
+            "runs": runs.get("runs", []),
+        }))
         return
 
-    port = getattr(args, "port", None) or int(os.environ.get("NEBO_CLI_PORT", 7861))
-    mode_note = f"  (mode: {mode})" if mode else ""
-    print(f"Nebo daemon: running on port {port}{mode_note}")
+    project = f" — {info['project']}" if info.get("project") else ""
+    mode_note = f"  (mode: {info['mode']})" if info.get("mode") else ""
+    print(f"Nebo daemon: running{project}{mode_note}")
+    if info.get("workspace"):
+        print(f"  workspace: {info['workspace']}")
+    if info.get("ui_url"):
+        print(f"  UI: {info['ui_url']}")
 
     run_list = runs.get("runs", [])
     if run_list:
@@ -402,26 +475,134 @@ def cmd_status(args: argparse.Namespace) -> None:
                   f"texts={r.get('text_count', 0)}")
 
 
-def cmd_stop(args: argparse.Namespace) -> None:
-    """Stop the daemon."""
-    port = args.port
-    pid = _read_pid()
+def _stop_daemon(entry) -> bool:
+    """SIGTERM one registered daemon and wait for it to let go.
 
-    if pid and _process_alive(pid):
-        os.kill(pid, signal.SIGTERM)
-        print(f"Sent SIGTERM to daemon (PID {pid})")
-        # Wait for it to die
-        for _ in range(30):
-            if not _process_alive(pid):
+    `entry` comes from the registry, which only returns a daemon whose lock
+    is held right now — so the pid is a live nebo daemon, never a recycled
+    one. Nothing is ever stopped by name or by port.
+    """
+    from nebo.core import registry
+
+    if entry.pid <= 1 or entry.pid == os.getpid():
+        return False
+    try:
+        os.kill(entry.pid, signal.SIGTERM)
+    except OSError:
+        return registry.lookup(entry.key) is None
+    for _ in range(50):
+        if registry.lookup(entry.key) is None:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def cmd_stop(args: argparse.Namespace) -> None:
+    """Stop this workspace's daemon (or every daemon with --all)."""
+    from nebo.core import registry
+
+    if getattr(args, "all", False):
+        entries = registry.list_live()
+        if not entries:
+            print("No nebo daemons are running.")
+            return
+    else:
+        workspace = resolve_workspace(getattr(args, "workspace", None))
+        if workspace is None:
+            print(
+                "No nebo workspace here (no .nebo/ in this directory or above).\n"
+                "  Use --workspace PATH to name one, or --all to stop every daemon."
+            )
+            return
+        entry = registry.lookup(workspace_key(workspace))
+        if entry is None:
+            print(f"Nebo daemon is not running for {workspace}.")
+            return
+        entries = [entry]
+
+    for entry in entries:
+        if _stop_daemon(entry):
+            print(f"Stopped {entry.name} (PID {entry.pid})")
+        else:
+            print(
+                f"Sent SIGTERM to {entry.name} (PID {entry.pid}), "
+                "but it has not exited yet."
+            )
+
+
+def cmd_projects(args: argparse.Namespace) -> None:
+    """List the nebo daemons running on this machine."""
+    from nebo.core import registry
+
+    entries = registry.list_live()
+    gateway = registry.gateway_info()
+    if getattr(args, "json", False):
+        print(json.dumps({
+            "projects": [
+                {"name": e.name, "workspace": e.workspace, "pid": e.pid,
+                 "address": e.address, "ui_url": e.ui_url}
+                for e in entries
+            ],
+            "gateway": gateway,
+        }))
+        return
+
+    if not entries:
+        print("No nebo daemons are running.")
+    for e in entries:
+        print(f"{e.name}  (PID {e.pid})")
+        print(f"  workspace: {e.workspace}")
+        print(f"  UI: {e.ui_url}")
+    if gateway and gateway.get("port"):
+        print(f"\nGateway: http://localhost:{gateway['port']}/ (PID {gateway.get('pid')})")
+    else:
+        print("\nGateway: not running" + (
+            " — start it with `nebo gateway`" if any(e.socket for e in entries) else ""
+        ))
+
+
+def cmd_gateway(args: argparse.Namespace) -> None:
+    """Run (or stop) the browser gateway that fronts every project."""
+    from nebo.core import registry
+
+    if getattr(args, "action", "run") == "stop":
+        info = registry.gateway_info()
+        pid = (info or {}).get("pid")
+        if not pid:
+            print("Nebo gateway is not running.")
+            return
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        for _ in range(50):
+            if registry.gateway_info() is None:
                 break
             time.sleep(0.1)
-        _remove_pid()
-        print("Nebo daemon stopped.")
-    elif _is_alive(port):
-        print(f"Daemon is running on port {port} but PID unknown. Use kill manually.")
-    else:
-        print("Nebo daemon is not running.")
-        _remove_pid()
+        print(f"Stopped the nebo gateway (PID {pid})")
+        return
+
+    from nebo.server import gateway as _gateway
+
+    argv = []
+    if getattr(args, "host", None):
+        argv += ["--host", args.host]
+    if getattr(args, "port", None) is not None:
+        argv += ["--port", str(args.port)]
+    info = registry.gateway_info()
+    if info and info.get("port"):
+        print(
+            f"A nebo gateway is already running on port {info['port']} "
+            f"(PID {info.get('pid')}).\n"
+            "  Stop it first with `nebo gateway stop` to restart it with "
+            "different options.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    shown = args.host if getattr(args, "host", None) else "localhost"
+    print(f"Nebo gateway on http://{shown}:{args.port or registry.gateway_port()}/")
+    print("Press Ctrl+C to stop.\n")
+    sys.exit(_gateway.main(argv))
 
 
 def cmd_text_ls(args: argparse.Namespace) -> None:
@@ -458,16 +639,24 @@ def cmd_text_ls(args: argparse.Namespace) -> None:
 
 def cmd_mcp(args: argparse.Namespace) -> None:
     """Print MCP connection config for Claude Code."""
-    port = getattr(args, "port", 7861)
+    # No port by default: the bridge finds the project's daemon through the
+    # registry on every call. An MCP client launches the bridge from a cwd
+    # of its own choosing, so the workspace is pinned in the env instead.
+    port = getattr(args, "port", None)
     nebo_args = ["mcp-stdio"]
-    if port != 7861:
+    env: dict[str, str] = {}
+    if port is not None:
         nebo_args += ["--port", str(port)]
+    else:
+        workspace = resolve_workspace(getattr(args, "workspace", None))
+        if workspace:
+            env["NEBO_WORKSPACE"] = workspace
     config = {
         "mcpServers": {
             "nebo": {
                 "command": "nebo",
                 "args": nebo_args,
-                "env": {},
+                "env": env,
             }
         }
     }
@@ -1163,12 +1352,18 @@ def _common_conn_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(add_help=False)
     p.add_argument(
         "--url",
-        help="Daemon URL (overrides --port). Default: NEBO_CLI_URL env or http://localhost:7861.",
+        help="Daemon URL (overrides --port and --workspace). Default: NEBO_CLI_URL env.",
     )
     p.add_argument(
         "--port",
         type=int,
-        help="Daemon port. Default: NEBO_CLI_PORT env or 7861.",
+        help="Daemon TCP port on localhost. Default: NEBO_CLI_PORT env.",
+    )
+    p.add_argument(
+        "--workspace",
+        help="Workspace whose daemon to use (a .nebo directory or hf:// URI). "
+             "Default: NEBO_WORKSPACE env, else the nearest .nebo/ at or above "
+             "the current directory.",
     )
     p.add_argument(
         "--api-token",
@@ -1187,6 +1382,7 @@ def _conn_kwargs(args: argparse.Namespace) -> dict:
     return {
         "url": getattr(args, "url", None),
         "port": getattr(args, "port", None),
+        "workspace": getattr(args, "workspace", None),
         "api_token": getattr(args, "api_token", None),
     }
 
@@ -1338,18 +1534,39 @@ def main() -> None:
         version=f"nebo {_get_version()}",
         help="Show the nebo version and exit",
     )
-    parser.add_argument("--port", type=int, default=7861, help="Daemon port (default: 7861)")
+    parser.add_argument("--port", type=int, default=None, help=argparse.SUPPRESS)
     subparsers = parser.add_subparsers(dest="command")
 
     # serve
     p_serve = subparsers.add_parser("serve", help="Start the persistent daemon server")
-    p_serve.add_argument("--host", default="localhost", help="Host to bind (default: localhost)")
-    p_serve.add_argument("--port", type=int, default=7861, help="Port (default: 7861)")
+    p_serve.add_argument(
+        "--host", default=None,
+        help="Bind TCP on this interface and serve the UI directly (direct "
+             "mode; implies --port 7861 unless given). Default: no TCP — the "
+             "daemon listens on a Unix socket behind the gateway.",
+    )
+    p_serve.add_argument(
+        "--port", type=int, default=None,
+        help="Bind this TCP port and serve the UI directly at its root "
+             "(direct mode — what containers and Spaces use). Default: none; "
+             "projects share the gateway on port 7861 under /p/<project>/.",
+    )
+    p_serve.add_argument(
+        "--no-gateway", action="store_true",
+        help="Socket mode only: don't auto-start the browser gateway.",
+    )
+    p_serve.add_argument(
+        "--idle-timeout", type=float, metavar="SECONDS",
+        help="Exit after this long with no requests, no ingest and no open "
+             "browser tab (default: never). Env: NEBO_IDLE_TIMEOUT.",
+    )
     p_serve.add_argument("--daemon", "-d", action="store_true", help="Run in background")
     p_serve.add_argument(
         "--logdir",
-        default=".nebo",
-        help="Workspace the daemon watches for .nebo files (default: ./.nebo). "
+        default=None,
+        help="Workspace the daemon watches for .nebo files (default: "
+             "NEBO_WORKSPACE, else the nearest .nebo/ at or above the current "
+             "directory, else ./.nebo). "
              "Either a local directory or a Hugging Face repo, e.g. "
              "hf://datasets/acme/runs — a bucket workspace keeps runs durable "
              "independently of the machine serving them.",
@@ -1436,8 +1653,41 @@ def main() -> None:
     )
 
     # stop
-    p_stop = subparsers.add_parser("stop", help="Stop the daemon")
-    p_stop.add_argument("--port", type=int, default=7861)
+    p_stop = subparsers.add_parser(
+        "stop", help="Stop this workspace's daemon (--all for every daemon)",
+    )
+    p_stop.add_argument(
+        "--workspace",
+        help="Workspace whose daemon to stop. Default: NEBO_WORKSPACE env, "
+             "else the nearest .nebo/ at or above the current directory.",
+    )
+    p_stop.add_argument("--all", action="store_true", help="Stop every running nebo daemon")
+
+    # projects
+    p_projects = subparsers.add_parser(
+        "projects", help="List the nebo daemons running on this machine",
+    )
+    p_projects.add_argument("--json", action="store_true", help="Emit JSON")
+
+    # gateway
+    p_gateway = subparsers.add_parser(
+        "gateway",
+        help="Run the browser gateway that serves every project from one port",
+    )
+    p_gateway.add_argument(
+        "action", nargs="?", choices=["run", "stop"], default="run",
+        help="run (default, foreground) or stop the running gateway",
+    )
+    p_gateway.add_argument(
+        "--host", default=None,
+        help="Interface to bind (default: localhost). Use 0.0.0.0 to open "
+             "your projects from another device — this exposes EVERY running "
+             "project on that network.",
+    )
+    p_gateway.add_argument(
+        "--port", type=int, default=None,
+        help="Port (default: NEBO_GATEWAY_PORT env or 7861)",
+    )
 
     # load
     p_load = subparsers.add_parser(
@@ -1447,11 +1697,20 @@ def main() -> None:
 
     # mcp
     p_mcp = subparsers.add_parser("mcp", help="Print MCP config for Claude Code")
-    p_mcp.add_argument("--port", type=int, default=7861, help="Daemon port to embed in the MCP config")
+    p_mcp.add_argument(
+        "--port", type=int, default=None,
+        help="Pin the MCP bridge to a daemon on this TCP port. Default: none "
+             "— the bridge finds the project's daemon itself.",
+    )
+    p_mcp.add_argument(
+        "--workspace",
+        help="Workspace to pin in the config (default: the one owning the "
+             "current directory).",
+    )
 
     # mcp-stdio (internal)
     p_mcp_stdio = subparsers.add_parser("mcp-stdio", help="Run MCP stdio transport")
-    p_mcp_stdio.add_argument("--port", type=int, default=7861)
+    p_mcp_stdio.add_argument("--port", type=int, default=None)
 
     # skills
     p_skills = subparsers.add_parser(
@@ -1723,6 +1982,8 @@ def main() -> None:
         "cache": cmd_cache,
         "status": cmd_status,
         "stop": cmd_stop,
+        "projects": cmd_projects,
+        "gateway": cmd_gateway,
         "load": cmd_load,
         "mcp": cmd_mcp,
         "mcp-stdio": cmd_mcp_stdio,
@@ -1753,8 +2014,14 @@ def main() -> None:
     # malformed query params (422). URLError covers daemon-not-running.
     import urllib.error
 
+    from nebo.client import NoDaemonError
+    from nebo.core.registry import RegistryError
+
     try:
         handler(args)
+    except (NoDaemonError, RegistryError) as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(1)
     except urllib.error.HTTPError as e:
         body = ""
         try:
@@ -1771,7 +2038,7 @@ def main() -> None:
     except urllib.error.URLError as e:
         print(
             f"could not reach the nebo daemon: {e.reason}. "
-            "Start it with `nebo serve` (default port 7861).",
+            "Start it with `nebo serve` in the project directory.",
             file=sys.stderr,
         )
         sys.exit(1)

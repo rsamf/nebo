@@ -41,7 +41,7 @@ class TestCLI:
 
     def test_mcp_outputs_valid_json(self, capsys: pytest.CaptureFixture) -> None:
         """nebo mcp should output valid JSON config."""
-        args = argparse.Namespace(port=7861)
+        args = argparse.Namespace(port=None)
         cmd_mcp(args)
         config = self._parse_mcp_config(capsys.readouterr().out)
         assert "mcpServers" in config
@@ -49,13 +49,49 @@ class TestCLI:
         assert config["mcpServers"]["nebo"]["command"] == "nebo"
         assert "mcp-stdio" in config["mcpServers"]["nebo"]["args"]
 
-    def test_mcp_default_port_omits_port_flag(self, capsys: pytest.CaptureFixture) -> None:
-        """At the default port, --port should NOT appear in args (keeps output minimal)."""
-        args = argparse.Namespace(port=7861)
+    def test_mcp_without_port_omits_port_flag(self, capsys: pytest.CaptureFixture) -> None:
+        """With no --port the bridge resolves its daemon per call, so no
+        port may be baked into the config."""
+        args = argparse.Namespace(port=None)
         cmd_mcp(args)
         config = self._parse_mcp_config(capsys.readouterr().out)
         nebo_args = config["mcpServers"]["nebo"]["args"]
-        assert "--port" not in nebo_args
+        assert nebo_args == ["mcp-stdio"]
+
+    def test_mcp_explicit_default_port_is_kept(self, capsys: pytest.CaptureFixture) -> None:
+        """7861 is the gateway unless a daemon was started with --port 7861;
+        asking for it explicitly must pin it."""
+        cmd_mcp(argparse.Namespace(port=7861))
+        config = self._parse_mcp_config(capsys.readouterr().out)
+        assert config["mcpServers"]["nebo"]["args"] == ["mcp-stdio", "--port", "7861"]
+
+    def test_mcp_config_pins_workspace(
+        self, capsys: pytest.CaptureFixture, tmp_path, monkeypatch
+    ) -> None:
+        """An MCP client launches the bridge from wherever it likes, so the
+        config carries the project's workspace rather than relying on cwd."""
+        from nebo.server.workspace import normalize_workspace
+
+        ws = tmp_path / "proj" / ".nebo"
+        ws.mkdir(parents=True)
+        monkeypatch.delenv("NEBO_NO_DISCOVERY", raising=False)
+        monkeypatch.chdir(tmp_path / "proj")
+        cmd_mcp(argparse.Namespace(port=None))
+        server = self._parse_mcp_config(capsys.readouterr().out)["mcpServers"]["nebo"]
+        assert server["env"] == {"NEBO_WORKSPACE": normalize_workspace(ws)}
+        assert server["args"] == ["mcp-stdio"]
+
+    def test_mcp_explicit_workspace_flag(self, capsys: pytest.CaptureFixture, tmp_path) -> None:
+        from nebo.server.workspace import normalize_workspace
+
+        cmd_mcp(argparse.Namespace(port=None, workspace=str(tmp_path / "w")))
+        server = self._parse_mcp_config(capsys.readouterr().out)["mcpServers"]["nebo"]
+        assert server["env"] == {"NEBO_WORKSPACE": normalize_workspace(tmp_path / "w")}
+
+    def test_mcp_port_wins_over_workspace(self, capsys: pytest.CaptureFixture, tmp_path) -> None:
+        cmd_mcp(argparse.Namespace(port=9000, workspace=str(tmp_path / "w")))
+        server = self._parse_mcp_config(capsys.readouterr().out)["mcpServers"]["nebo"]
+        assert server["env"] == {} and "--port" in server["args"]
 
     def test_mcp_custom_port_forwarded_to_args(self, capsys: pytest.CaptureFixture) -> None:
         """`nebo mcp --port 9000` must embed --port 9000 in the printed MCP config.
@@ -629,11 +665,6 @@ def _run_cli_with_stderr(argv: list[str]) -> tuple[int, str]:
 
 
 def test_serve_refuses_remote_equal_to_logdir(tmp_path, monkeypatch):
-    # Stub out the "is a daemon already running" probe so this test isn't
-    # affected by a developer who happens to have `nebo serve` running on
-    # the default port — cmd_serve short-circuits with "already running"
-    # before reaching the conflict check otherwise.
-    monkeypatch.setattr("nebo.cli._is_alive", lambda port: False)
     code, err = _run_cli_with_stderr([
         "serve",
         "--logdir", str(tmp_path),
@@ -644,7 +675,6 @@ def test_serve_refuses_remote_equal_to_logdir(tmp_path, monkeypatch):
 
 
 def test_serve_no_local_without_remote_errors(tmp_path, monkeypatch):
-    monkeypatch.setattr("nebo.cli._is_alive", lambda port: False)
     code, err = _run_cli_with_stderr([
         "serve", "--logdir", str(tmp_path), "--no-local",
     ])
@@ -653,7 +683,6 @@ def test_serve_no_local_without_remote_errors(tmp_path, monkeypatch):
 
 
 def test_serve_remote_and_ephemeral_mutually_exclusive(tmp_path, monkeypatch):
-    monkeypatch.setattr("nebo.cli._is_alive", lambda port: False)
     code, err = _run_cli_with_stderr([
         "serve", "--logdir", str(tmp_path),
         "--remote", str(tmp_path / "r"), "--remote-ephemeral",
@@ -750,25 +779,27 @@ class TestIsAlive:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         return server
 
-    def test_is_alive_without_httpx(self, block_import):
-        from nebo.cli import _is_alive
+    def test_daemon_answers_without_httpx(self, block_import):
+        from nebo.cli import _daemon_answers
 
         server = self._health_server()
         try:
             with block_import("httpx"):
-                assert _is_alive(server.server_address[1]) is True
+                assert _daemon_answers(
+                    f"http://127.0.0.1:{server.server_address[1]}"
+                ) is True
         finally:
             server.shutdown()
 
-    def test_is_alive_false_on_dead_port(self):
+    def test_daemon_answers_false_on_dead_port(self):
         import socket
 
-        from nebo.cli import _is_alive
+        from nebo.cli import _daemon_answers
 
         with socket.socket() as s:  # grab a port that is definitely closed
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
-        assert _is_alive(port) is False
+        assert _daemon_answers(f"http://127.0.0.1:{port}") is False
 
 
 class TestMediaCli:
@@ -903,3 +934,325 @@ class TestSkillsCli:
     def test_singular_skill_command_removed(self):
         code, _err = _run_cli_with_stderr(["skill", "list"])
         assert code == 2
+
+
+# ─── Projects: socket daemons, the registry, the gateway ────────────────────
+
+import os
+import signal
+import subprocess
+import sys
+import time
+
+
+@pytest.fixture
+def serve_env(monkeypatch):
+    """cmd_serve configures the daemon through os.environ; put it back."""
+    saved = dict(os.environ)
+    yield
+    os.environ.clear()
+    os.environ.update(saved)
+
+
+@pytest.fixture
+def fake_launch(monkeypatch, serve_env):
+    """Record how the daemon and gateway would be started, start neither."""
+    import uvicorn
+
+    calls = {"uvicorn": [], "gateway": [], "gateway_result": (True, "http://localhost:7861")}
+
+    def fake_run(app, **kwargs):
+        calls["uvicorn"].append({"app": app, **kwargs})
+
+    def fake_ensure(port=None, **kw):
+        calls["gateway"].append(port)
+        return calls["gateway_result"]
+
+    monkeypatch.setattr(uvicorn, "run", fake_run)
+    monkeypatch.setattr("nebo.server.gateway.ensure_gateway", fake_ensure)
+    monkeypatch.setattr("nebo.server.gateway._port_in_use", lambda port: False)
+    return calls
+
+
+def _ws(tmp_path) -> str:
+    from nebo.server.workspace import normalize_workspace
+
+    d = tmp_path / "proj" / ".nebo"
+    d.mkdir(parents=True, exist_ok=True)
+    return normalize_workspace(d)
+
+
+def _names(ws: str) -> tuple[str, str]:
+    from nebo.server.workspace import project_name, workspace_key
+
+    key = workspace_key(ws)
+    return key, project_name(ws, key)
+
+
+def test_serve_socket_mode_env_and_uds(tmp_path, fake_launch):
+    from nebo.core import registry
+
+    ws = _ws(tmp_path)
+    key, name = _names(ws)
+    out = _run_cli(["serve", "--logdir", ws, "--no-cache"])
+    run = fake_launch["uvicorn"][0]
+    assert run["uds"] == str(registry.socket_path(key))
+    assert "host" not in run and "port" not in run
+    assert run["factory"] is True
+    assert os.environ["NEBO_REGISTER"] == "1"
+    assert os.environ["NEBO_SOCKET"] == str(registry.socket_path(key))
+    assert os.environ["NEBO_LOGDIR"] == ws
+    assert "NEBO_DAEMON_PORT" not in os.environ
+    assert fake_launch["gateway"] == [None]
+    assert f"http://localhost:7861/p/{name}/" in out
+
+
+def test_serve_port_flag_selects_direct_mode(tmp_path, fake_launch):
+    ws = _ws(tmp_path)
+    out = _run_cli(["serve", "--logdir", ws, "--no-cache", "--port", "7999"])
+    run = fake_launch["uvicorn"][0]
+    assert (run["host"], run["port"]) == ("localhost", 7999)
+    assert "uds" not in run
+    assert os.environ["NEBO_REGISTER"] == "1"
+    assert os.environ["NEBO_DAEMON_PORT"] == "7999"
+    assert os.environ["NEBO_DAEMON_HOST"] == "localhost"
+    assert "NEBO_SOCKET" not in os.environ
+    assert fake_launch["gateway"] == []  # a direct daemon serves its own UI
+    assert "http://localhost:7999/" in out
+
+
+def test_serve_host_flag_selects_direct_mode(tmp_path, fake_launch):
+    ws = _ws(tmp_path)
+    _run_cli(["serve", "--logdir", ws, "--no-cache", "--host", "0.0.0.0"])
+    run = fake_launch["uvicorn"][0]
+    assert (run["host"], run["port"]) == ("0.0.0.0", 7861)
+
+
+def test_serve_direct_mode_reports_a_taken_port(tmp_path, fake_launch, monkeypatch):
+    monkeypatch.setattr("nebo.server.gateway._port_in_use", lambda port: True)
+    code, err = _run_cli_with_stderr(
+        ["serve", "--logdir", _ws(tmp_path), "--no-cache", "--port", "7999"]
+    )
+    assert code == 2 and "7999" in err
+    assert fake_launch["uvicorn"] == []
+
+
+def test_serve_refuses_when_workspace_already_served(tmp_path, fake_launch):
+    """Scoped to this workspace: it names the live daemon and starts nothing.
+    Exit 0 — for an agent running `nebo serve -d`, 'already up' is success."""
+    from nebo.core import registry
+    from nebo.core.registry import Entry, Registration
+
+    ws = _ws(tmp_path)
+    key, name = _names(ws)
+    reg = Registration.acquire(Entry(
+        key=key, name=name, workspace=ws, pid=os.getpid(),
+        socket=str(registry.socket_path(key)),
+    ))
+    try:
+        out = _run_cli(["serve", "--logdir", ws, "--no-cache"])
+    finally:
+        reg.release()
+    assert "already" in out and str(os.getpid()) in out
+    assert f"/p/{name}/" in out
+    assert fake_launch["uvicorn"] == []
+
+
+def test_serve_other_workspace_is_not_refused(tmp_path, fake_launch):
+    """The whole point: project B starts while project A is running."""
+    from nebo.core.registry import Entry, Registration
+
+    other = _ws(tmp_path / "a")
+    key, name = _names(other)
+    reg = Registration.acquire(Entry(
+        key=key, name=name, workspace=other, pid=os.getpid(), port=7861,
+    ))
+    try:
+        _run_cli(["serve", "--logdir", _ws(tmp_path / "b"), "--no-cache"])
+    finally:
+        reg.release()
+    assert len(fake_launch["uvicorn"]) == 1
+
+
+def test_serve_default_logdir_walks_up(tmp_path, fake_launch, monkeypatch):
+    ws = _ws(tmp_path)
+    sub = tmp_path / "proj" / "src" / "deep"
+    sub.mkdir(parents=True)
+    monkeypatch.delenv("NEBO_NO_DISCOVERY", raising=False)
+    monkeypatch.chdir(sub)
+    _run_cli(["serve", "--no-cache"])
+    assert os.environ["NEBO_LOGDIR"] == ws
+
+
+def test_serve_default_logdir_falls_back_to_cwd(tmp_path, fake_launch, monkeypatch):
+    from nebo.server.workspace import normalize_workspace
+
+    monkeypatch.chdir(tmp_path)
+    _run_cli(["serve", "--no-cache"])
+    assert os.environ["NEBO_LOGDIR"] == normalize_workspace(tmp_path / ".nebo")
+
+
+def test_serve_idle_timeout_env(tmp_path, fake_launch):
+    _run_cli(["serve", "--logdir", _ws(tmp_path), "--no-cache", "--idle-timeout", "900"])
+    assert float(os.environ["NEBO_IDLE_TIMEOUT"]) == 900.0
+
+
+def test_serve_no_gateway_flag(tmp_path, fake_launch):
+    out = _run_cli(["serve", "--logdir", _ws(tmp_path), "--no-cache", "--no-gateway"])
+    assert fake_launch["gateway"] == []
+    assert "nebo gateway" in out  # says how to get a browser URL later
+
+
+def test_serve_warns_when_gateway_unavailable(tmp_path, fake_launch):
+    fake_launch["gateway_result"] = (False, "port 7861 is in use by another program")
+    out = _run_cli(["serve", "--logdir", _ws(tmp_path), "--no-cache"])
+    assert "port 7861 is in use" in out and "nebo gateway --port" in out
+    assert len(fake_launch["uvicorn"]) == 1  # the daemon still starts
+
+
+def _held_registration(ws: str) -> subprocess.Popen:
+    """A child process that holds a workspace's registration, like a daemon."""
+    key, name = _names(ws)
+    code = (
+        "import os, time\n"
+        "from nebo.core.registry import Entry, Registration\n"
+        f"reg = Registration.acquire(Entry(key={key!r}, name={name!r}, "
+        f"workspace={ws!r}, pid=os.getpid(), port=7999))\n"
+        "print('held', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+    assert proc.stdout.readline().strip() == "held"
+    return proc
+
+
+def test_stop_signals_registered_pid_only(tmp_path):
+    from nebo.core import registry
+
+    ws_a, ws_b = _ws(tmp_path / "a"), _ws(tmp_path / "b")
+    a, b = _held_registration(ws_a), _held_registration(ws_b)
+    try:
+        out = _run_cli(["stop", "--workspace", ws_a])
+        assert a.wait(timeout=5) == -signal.SIGTERM
+        assert b.poll() is None, "stopping one project must not touch another"
+        assert "stopped" in out.lower()
+        assert registry.lookup(_names(ws_a)[0]) is None
+        assert registry.lookup(_names(ws_b)[0]) is not None
+    finally:
+        for proc in (a, b):
+            if proc.poll() is None:
+                proc.kill()
+
+
+def test_stop_resolves_workspace_from_cwd(tmp_path, monkeypatch):
+    ws = _ws(tmp_path)
+    proc = _held_registration(ws)
+    try:
+        monkeypatch.delenv("NEBO_NO_DISCOVERY", raising=False)
+        monkeypatch.chdir(tmp_path / "proj")
+        _run_cli(["stop"])
+        assert proc.wait(timeout=5) == -signal.SIGTERM
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+
+def test_stop_nothing_running(tmp_path):
+    out = _run_cli(["stop", "--workspace", _ws(tmp_path)])
+    assert "not running" in out
+
+
+def test_stop_without_a_workspace_says_so(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    out = _run_cli(["stop"])
+    assert "--workspace" in out and "--all" in out
+
+
+def test_stop_all(tmp_path):
+    a, b = _held_registration(_ws(tmp_path / "a")), _held_registration(_ws(tmp_path / "b"))
+    try:
+        _run_cli(["stop", "--all"])
+        assert a.wait(timeout=5) == -signal.SIGTERM
+        assert b.wait(timeout=5) == -signal.SIGTERM
+    finally:
+        for proc in (a, b):
+            if proc.poll() is None:
+                proc.kill()
+
+
+def test_projects_lists_live(tmp_path):
+    from nebo.core import registry
+    from nebo.core.registry import Entry, Registration
+
+    ws = _ws(tmp_path)
+    key, name = _names(ws)
+    reg = Registration.acquire(Entry(
+        key=key, name=name, workspace=ws, pid=os.getpid(),
+        socket=str(registry.socket_path(key)),
+    ))
+    try:
+        out = _run_cli(["projects"])
+        assert name in out and ws in out and f"/p/{name}/" in out
+        assert "gateway: not running" in out.lower()
+        parsed = json.loads(_run_cli(["projects", "--json"]))
+    finally:
+        reg.release()
+    assert parsed["gateway"] is None
+    assert parsed["projects"] == [{
+        "name": name, "workspace": ws, "pid": os.getpid(),
+        "address": registry.Entry(key=key, name=name, workspace=ws, pid=1,
+                                  socket=str(registry.socket_path(key))).address,
+        "ui_url": f"http://localhost:7861/p/{name}/",
+    }]
+
+
+def test_projects_empty():
+    assert "No nebo daemons are running" in _run_cli(["projects"])
+
+
+def test_status_reports_project_and_ui_url(monkeypatch):
+    monkeypatch.setattr("nebo.client.get_run_history", lambda **c: {"runs": []})
+    monkeypatch.setattr("nebo.client.daemon_info", lambda **c: {
+        "address": "unix://%2Ftmp%2Fa.sock", "project": "proj-ab12",
+        "workspace": "/w/proj/.nebo", "mode": "local",
+        "ui_url": "http://localhost:7861/p/proj-ab12/",
+    })
+    out = _run_cli(["status"])
+    assert "proj-ab12" in out and "http://localhost:7861/p/proj-ab12/" in out
+    parsed = json.loads(_run_cli(["status", "--json"]))
+    assert parsed["project"] == "proj-ab12"
+    assert parsed["ui_url"] == "http://localhost:7861/p/proj-ab12/"
+    assert parsed["mode"] == "local"
+
+
+def test_conn_kwargs_forward_workspace(monkeypatch):
+    received: dict = {}
+
+    def fake(**c):
+        received.update(c)
+        return {"runs": []}
+
+    monkeypatch.setattr("nebo.client.get_run_history", fake)
+    _run_cli(["runs", "list", "--workspace", "/some/ws", "--json"])
+    assert received["workspace"] == "/some/ws"
+
+
+def test_no_daemon_error_is_a_clean_message(tmp_path, monkeypatch):
+    import urllib.error
+    import urllib.request
+
+    def refuse(req, timeout=None):
+        raise urllib.error.URLError("refused")
+
+    monkeypatch.setattr(urllib.request, "urlopen", refuse)
+    monkeypatch.delenv("NEBO_CLI_URL", raising=False)
+    monkeypatch.delenv("NEBO_CLI_PORT", raising=False)
+    ws = _ws(tmp_path)
+    code, err = _run_cli_with_stderr(["graph", "show", "--workspace", ws])
+    assert code == 1
+    assert "no nebo daemon is serving" in err and ws in err
+    assert "Traceback" not in err
+
+
+def test_gateway_stop_when_not_running():
+    assert "not running" in _run_cli(["gateway", "stop"])
