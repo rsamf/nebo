@@ -106,18 +106,18 @@ def test_second_registration_leaves_live_socket(logdir, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "idle_for, ws_clients, timeout, expected",
+    "idle_for, busy, timeout, expected",
     [
         (10.0, 0, 5.0, True),     # quiet past the timeout
         (5.0, 0, 5.0, True),      # exactly at the timeout
         (4.9, 0, 5.0, False),     # not yet
-        (999.0, 1, 5.0, False),   # an open browser tab keeps it alive
+        (999.0, 1, 5.0, False),   # an open tab or in-flight request keeps it alive
         (999.0, 0, 0.0, False),   # 0 = disabled
     ],
 )
-def test_idle_expired_function(idle_for, ws_clients, timeout, expected):
+def test_idle_expired_function(idle_for, busy, timeout, expected):
     now = 1000.0
-    assert idle_expired(now, now - idle_for, ws_clients, timeout) is expected
+    assert idle_expired(now, now - idle_for, busy, timeout) is expected
 
 
 def test_request_bumps_activity_but_health_does_not():
@@ -161,3 +161,55 @@ def test_no_idle_loop_by_default(monkeypatch):
     with TestClient(create_daemon_app(state=state)):
         time.sleep(0.3)
     assert stopped == []
+
+
+def test_inflight_request_blocks_idle_shutdown(monkeypatch):
+    """`nebo runs wait` is one long-poll. Activity stamped only when a request
+    *starts* would let the daemon SIGTERM itself under a waiter — leaving a
+    daemon that holds its lock but no longer accepts connections."""
+    import threading
+
+    monkeypatch.setenv("NEBO_IDLE_TIMEOUT", "0.3")
+    state = DaemonState()
+    stopped: list[float] = []
+    state._shutdown = lambda: stopped.append(time.monotonic())
+    with TestClient(create_daemon_app(state=state)) as client:
+        client.post(
+            "/events", params={"run_id": "r1"},
+            json=[{"type": "run_start", "data": {"script_path": "x.py"}}],
+        )
+        started = time.monotonic()
+        waiter = threading.Thread(
+            target=lambda: client.get("/runs/r1/alerts/wait", params={"timeout": 1.5})
+        )
+        waiter.start()
+        time.sleep(1.0)  # > 3x the idle timeout, request still in flight
+        assert stopped == [], "the daemon shut down under an in-flight request"
+        waiter.join(timeout=5)
+        deadline = time.monotonic() + 3
+        while not stopped and time.monotonic() < deadline:
+            time.sleep(0.02)
+    assert stopped, "the daemon never shut down once the request finished"
+    assert stopped[0] - started >= 1.5
+
+
+def test_activity_is_stamped_when_a_request_finishes():
+    state = DaemonState()
+    client = TestClient(create_daemon_app(state=state))
+    client.get("/runs")
+    assert state.inflight == 0
+    state.last_activity = 0.0
+    client.get("/runs")
+    assert state.last_activity > 0.0 and state.inflight == 0
+
+
+def test_health_hides_the_workspace_path_when_auth_is_on(logdir, monkeypatch):
+    """/health is deliberately ungated. With a token configured it must not
+    hand an unauthenticated caller the workspace's path or bucket URI; the
+    key and project name are all a client needs to verify its daemon."""
+    monkeypatch.setenv("NEBO_API_TOKEN", "s3cret")
+    with TestClient(create_daemon_app()) as client:
+        body = client.get("/health").json()
+    assert body["workspace"] is None
+    assert body["workspace_key"] == workspace_key(logdir)
+    assert body["project"]

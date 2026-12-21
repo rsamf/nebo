@@ -211,16 +211,19 @@ HEARTBEAT_TICK_S = 1.0
 
 
 def idle_expired(
-    now: float, last_activity: float, ws_clients: int, timeout: float
+    now: float, last_activity: float, busy: int, timeout: float
 ) -> bool:
     """Whether an ``--idle-timeout`` daemon should exit.
 
-    Idle means no HTTP request (``/health`` excepted — listing projects must
-    not keep them alive), no ingest from any source, and no open WebSocket:
-    a browser tab left on a run is a user still watching it. ``timeout <= 0``
-    disables the check.
+    Idle means nothing in flight and nothing recent: ``busy`` counts open
+    WebSockets (a browser tab left on a run is a user still watching it) and
+    requests still being served (``nebo runs wait`` is one long-poll — a
+    daemon that exits under it stops accepting connections while still
+    holding its workspace lock). Beyond that, no HTTP request (``/health``
+    excepted — listing projects must not keep them alive) and no ingest from
+    any source for ``timeout`` seconds. ``timeout <= 0`` disables the check.
     """
-    if timeout <= 0 or ws_clients > 0:
+    if timeout <= 0 or busy > 0:
         return False
     return (now - last_activity) >= timeout
 
@@ -433,6 +436,8 @@ class DaemonState:
         # (SIGTERM to itself, which uvicorn turns into a graceful exit); it
         # is an attribute so tests can observe the request instead.
         self.last_activity: float = time.monotonic()
+        # Requests/WebSockets currently being served (/health excluded).
+        self.inflight: int = 0
         self._shutdown: Any = lambda: os.kill(os.getpid(), signal.SIGTERM)
         # Set by the lifespan when the directory watcher starts. Read-access
         # deep-ingest of shallow (header-only) runs delegates to it.
@@ -2015,7 +2020,7 @@ def create_daemon_app(state: DaemonState | None = None, port: int | None = None)
                     await asyncio.sleep(tick)
                     if idle_expired(
                         time.monotonic(), state.last_activity,
-                        len(state._ws_clients), idle_timeout,
+                        len(state._ws_clients) + state.inflight, idle_timeout,
                     ):
                         logger.info(
                             "nebo daemon idle for %.0fs — shutting down",
@@ -2089,9 +2094,19 @@ def create_daemon_app(state: DaemonState | None = None, port: int | None = None)
             self.app = app
 
         async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-            if scope["type"] in ("http", "websocket") and scope.get("path") != "/health":
+            if scope["type"] not in ("http", "websocket") or scope.get("path") == "/health":
+                await self.app(scope, receive, send)
+                return
+            # Counted while in flight and stamped again on the way out: a
+            # long-poll must hold the daemon up for its whole duration, and
+            # the idle clock starts when it ends, not when it began.
+            state.last_activity = time.monotonic()
+            state.inflight += 1
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                state.inflight -= 1
                 state.last_activity = time.monotonic()
-            await self.app(scope, receive, send)
 
     app.add_middleware(ActivityMiddleware)
 
@@ -2153,7 +2168,9 @@ def create_daemon_app(state: DaemonState | None = None, port: int | None = None)
         ws_key = workspace_key(ws_uri) if ws_uri else None
         return {
             "status": "ok",
-            "workspace": ws_uri,
+            # /health is ungated by design, so an auth-enabled daemon keeps
+            # its path / bucket URI to itself; the key is all a client needs.
+            "workspace": None if expected_token else ws_uri,
             "workspace_key": ws_key,
             "project": project_name(ws_uri, ws_key) if ws_key else None,
             "timestamp": time.time(),

@@ -180,14 +180,20 @@ key, three consumers (cache db, registry, discovery). Don't invent a second.
   `nebo.server`): `~/.nebo/daemons/` (`NEBO_DAEMONS_DIR`, mode 0700 — uvicorn
   chmods its sockets 0666, so the directory is the access control) holds
   `<key>.lock` (exclusive flock for the daemon's life), `<key>.json` (the
-  `Entry`: pid, name, workspace, socket|port) and `<key>.sock`. **Liveness is
+  `Entry`: pid, name, workspace, socket|port) and `<key>.sock`.
+  `daemons_dir()` **fails closed**: a directory it creates is 0700; an
+  existing one must be owned by you and closed to group/other or it raises,
+  and it never chmods a directory it didn't create. **Liveness is
   the held lock, never the files** — the kernel drops it on death, so a crash
   can't wedge a restart and nothing probes ports or pids. The lock is on its
   own file because the json is replaced atomically. Readers probe with a
   momentary shared lock, so `Registration.acquire` retries for 0.5 s before
   concluding a real daemon holds it; `list_live()` sweeps dead daemons' files
   *while holding that shared lock*, so it can't delete a starting daemon's
-  entry. There is no `~/.nebo/server.pid`.
+  entry. There is no `~/.nebo/server.pid`. Without `fcntl` (Windows, direct
+  mode only) liveness is "the entry's port answers `/health` with this
+  workspace key" — never a pid check (`os.kill(pid, 0)` is `CTRL_C_EVENT`
+  there, and pids recycle), and `nebo stop` refuses to signal.
 - **Socket mode is the default.** Plain `nebo serve` launches uvicorn with
   `uds=~/.nebo/daemons/<key>.sock`; `--port`/`--host` select **direct mode**
   (TCP, UI at the root — the Dockerfile/Spaces shape, also the no-`fcntl`
@@ -199,6 +205,15 @@ key, three consumers (cache db, registry, discovery). Don't invent a second.
   binding a Unix socket *unlinks whatever is at that path* — so a second
   daemon must lose in the lifespan or it would delete the live daemon's
   socket on its way to failing (`test_second_registration_leaves_live_socket`).
+- **Never start the daemon through `uvicorn.run` or `python -m uvicorn`.**
+  Both end with `finally: os.remove(config.uds)`, on *every* exit path — so a
+  daemon that lost the start race (two `nebo serve` passing the CLI pre-check
+  together) deleted the winner's socket, leaving it alive, locked and
+  unreachable. `nebo/server/launch.py` drives `uvicorn.Server` directly (no
+  such cleanup); the socket is removed only by `Registration.release()`.
+  `tests/test_daemon_process.py` spawns real daemons to hold this — a
+  TestClient or a stubbed launcher cannot see what the process does to the
+  socket file.
 - **Discovery** (`nebo/client.py:_resolve_url`): explicit `url`/`port`/
   `workspace` → `NEBO_CLI_URL`/`NEBO_CLI_PORT` → the workspace from
   `NEBO_WORKSPACE` or `find_workspace()` (nearest `.nebo/` dir upward;
@@ -207,7 +222,9 @@ key, three consumers (cache db, registry, discovery). Don't invent a second.
   resolved workspace with no live daemon raises `NoDaemonError` — it accepts
   the default port **only if** that daemon's `/health.workspace_key` matches.
   Never reintroduce a silent fallback: 7861 may be another project's daemon.
-  `/health` carries `workspace`, `workspace_key`, `project` for exactly this.
+  `/health` carries `workspace_key` and `project` for exactly this (and
+  `workspace`, the path/URI, only when no API token is configured — the
+  endpoint is ungated).
 - **Addresses are URLs.** A socket daemon is `unix://<percent-encoded path>`
   (`nebo/core/unixhttp.py`: `urlopen` is a drop-in that delegates every other
   scheme to `urllib.request.urlopen`; `UnixHTTPConnection` is the keep-alive
@@ -229,7 +246,11 @@ key, three consumers (cache db, registry, discovery). Don't invent a second.
   connection for another project; the gateway forces `Connection: close`
   upstream, forwards exactly `Content-Length` body bytes, and drops whatever
   follows. A chunked request body gets 411 (an undelimited body is how a
-  second request would slip through). `Upgrade` requests are spliced. Client
+  second request would slip through). A `Upgrade: websocket` request is
+  spliced **only after the daemon answers 101** (a refusal is relayed and the
+  connection ends); any other `Upgrade` (`curl --http2` sends `h2c`) has the
+  header dropped and is an ordinary request — splicing on the header alone
+  hands the rest of the connection to the first project. Client
   EOF ends the exchange (nginx's default), so a vanished client can't pin a
   long-poll. Don't add keep-alive or response parsing without re-deriving
   that isolation. Project names are `<dir>-<key[:4]>` — always suffixed, so a
@@ -243,9 +264,11 @@ key, three consumers (cache db, registry, discovery). Don't invent a second.
   URLs, the WebSocket and copied embed links must all go through it. Behind
   the gateway all projects share localStorage, so the API token is keyed by
   mount path; layout keys are deliberately shared.
-- **`--idle-timeout`** (`idle_expired` in `daemon.py`): no HTTP request
-  (`/health` excluded, so `nebo projects` and healthchecks don't keep a daemon
-  alive), no ingest from any source, and no open WebSocket for N seconds →
+- **`--idle-timeout`** (`idle_expired` in `daemon.py`): nothing in flight
+  (`state.inflight` requests + open WebSockets — a `nebo runs wait` long-poll
+  must hold the daemon up, since a daemon that SIGTERMs itself under one stops
+  accepting while still holding its lock) and no request (`/health` excluded,
+  so `nebo projects` and healthchecks don't count) or ingest for N seconds →
   the daemon SIGTERMs itself. Off by default.
 - **CLI**: `nebo serve` on an already-served workspace reports it and exits 0;
   `nebo stop [--workspace|--all]` kills only a pid from a registry entry whose

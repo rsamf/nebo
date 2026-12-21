@@ -21,8 +21,14 @@ Design constraints, all deliberate:
   ``Content-Length`` bytes, and discards anything after it. A request body
   with no length (chunked) is refused with 411 for the same reason: an
   undelimited body is how a second request would slip through.
-- **WebSockets are spliced.** An ``Upgrade`` request keeps its connection
-  headers and the two sockets are piped until either side closes.
+- **WebSockets are spliced — after the daemon says 101.** A
+  ``Upgrade: websocket`` request keeps its connection headers, but nothing
+  the client sends is forwarded until the daemon has answered ``101``;
+  only then are the two sockets piped until either side closes. A refusal
+  is relayed and the connection ends. Any other ``Upgrade`` (``h2c`` from
+  ``curl --http2``) is hop-by-hop noise: the header is dropped and the
+  request is handled like every other one. Splicing on the mere presence of
+  the header would hand the rest of the connection to the first project.
 
 The price is no keep-alive on the browser path — one connection per fetch,
 which is negligible on loopback or a LAN.
@@ -49,6 +55,8 @@ PREFIX = "/p/"
 IDENTITY_PATH = "/_nebo/gateway"
 MAX_HEAD = 64 * 1024
 HEAD_TIMEOUT_S = 10.0
+# How long a daemon may take to answer a WebSocket handshake.
+UPGRADE_TIMEOUT_S = 30.0
 _CHUNK = 64 * 1024
 # After refusing a request whose body we never read, keep reading briefly
 # before closing: closing a socket with unread input makes the kernel send a
@@ -56,6 +64,8 @@ _CHUNK = 64 * 1024
 _LINGER_S = 0.25
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 _HOP_HEADERS = {"connection", "keep-alive", "proxy-connection", "x-forwarded-prefix"}
+# Dropped too unless the request is a WebSocket handshake.
+_UPGRADE_HEADERS = {"upgrade", "http2-settings"}
 _REASONS = {
     200: "OK", 308: "Permanent Redirect", 400: "Bad Request",
     404: "Not Found", 408: "Request Timeout", 411: "Length Required",
@@ -313,8 +323,8 @@ class Gateway:
             }, head_only=head_only, linger=has_body)
             return
 
-        upgrade = "upgrade" in headers
-        if "transfer-encoding" in headers and not upgrade:
+        websocket = headers.get("upgrade", "").strip().lower() == "websocket"
+        if "transfer-encoding" in headers:
             await self._json(reader, writer, 411, {
                 "error": "length_required",
                 "detail": "the nebo gateway needs a Content-Length on request bodies",
@@ -336,19 +346,24 @@ class Gateway:
             }, head_only=head_only, linger=has_body)
             return
 
+        dropped = _HOP_HEADERS if websocket else _HOP_HEADERS | _UPGRADE_HEADERS
         kept = [
             line for line in header_lines
-            if line.partition(":")[0].strip().lower() not in _HOP_HEADERS
+            if line.partition(":")[0].strip().lower() not in dropped
         ]
-        kept.append("Connection: Upgrade" if upgrade else "Connection: close")
+        kept.append("Connection: Upgrade" if websocket else "Connection: close")
         kept.append(f"X-Forwarded-Prefix: {PREFIX}{name}")
         new_head = "\r\n".join([f"{method} /{rest}{suffix} {version}", *kept]) + "\r\n\r\n"
 
         try:
             up_writer.write(new_head.encode("latin-1"))
             await up_writer.drain()
+            if websocket and not await self._websocket_accepted(
+                reader, writer, up_reader, name
+            ):
+                return
             inbound = asyncio.ensure_future(
-                self._client_to_upstream(reader, up_writer, None if upgrade else length)
+                self._client_to_upstream(reader, up_writer, None if websocket else length)
             )
             outbound = asyncio.ensure_future(self._pipe(up_reader, writer))
             try:
@@ -365,6 +380,58 @@ class Gateway:
                 up_writer.close()
             except Exception:
                 pass
+
+    async def _websocket_accepted(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        up_reader: asyncio.StreamReader,
+        name: str,
+    ) -> bool:
+        """Relay the daemon's answer to a WebSocket handshake.
+
+        True only for ``101`` — the caller may then splice. Anything else is
+        an ordinary response: it is relayed (exactly its ``Content-Length``,
+        since the daemon was not asked to close) and the exchange is over,
+        with nothing further from the client ever reaching the daemon.
+        """
+        try:
+            head = await asyncio.wait_for(
+                up_reader.readuntil(b"\r\n\r\n"), UPGRADE_TIMEOUT_S
+            )
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError,
+                asyncio.LimitOverrunError, ConnectionError, OSError):
+            await self._json(reader, writer, 502, {
+                "error": "daemon_unreachable", "project": name,
+            })
+            return False
+        writer.write(head)
+        await writer.drain()
+        lines = head[:-4].decode("latin-1").split("\r\n")
+        status = lines[0].split(" ")
+        if len(status) >= 2 and status[1] == "101":
+            return True
+        length = 0
+        for line in lines[1:]:
+            key, sep, value = line.partition(":")
+            if sep and key.strip().lower() == "content-length":
+                try:
+                    length = max(0, int(value.strip()))
+                except ValueError:
+                    length = 0
+        try:
+            while length > 0:
+                data = await asyncio.wait_for(
+                    up_reader.read(min(_CHUNK, length)), UPGRADE_TIMEOUT_S
+                )
+                if not data:
+                    break
+                length -= len(data)
+                writer.write(data)
+                await writer.drain()
+        except (asyncio.TimeoutError, ConnectionError, OSError):
+            pass
+        return False
 
     @staticmethod
     async def _pipe(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
@@ -507,7 +574,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     try:
         asyncio.run(_run())
-    except registry.GatewayRunningError as e:
+    except registry.RegistryError as e:  # incl. GatewayRunningError
         print(f"nebo gateway: {e}", file=sys.stderr)
         return 1
     except OSError as e:

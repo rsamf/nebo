@@ -30,7 +30,7 @@ from typing import Any, Optional
 
 try:
     import fcntl
-except ImportError:  # Windows: no flock — liveness degrades to a pid check.
+except ImportError:  # Windows: no flock — liveness is a /health identity check.
     fcntl = None  # type: ignore[assignment]
 
 # sun_path is 108 bytes on Linux and 104 on macOS; stay clear of both.
@@ -61,19 +61,37 @@ class DaemonRunningError(RegistryError):
 
 
 def daemons_dir() -> Path:
-    """The registry directory, created private (0700).
+    """The registry directory: created private (0700), or refused.
 
-    uvicorn chmods the sockets it binds to 0666, so the directory is what
-    keeps other local users out.
+    uvicorn chmods the sockets it binds to 0666, so this directory is the
+    only thing between a daemon and every other local user. It therefore
+    fails closed: a directory nebo creates is 0700; one that already exists
+    must be yours and closed to group/other, or this raises. nebo never
+    chmods a directory it didn't create — `NEBO_DAEMONS_DIR=/tmp` must not
+    lock the machine out of /tmp, and a directory someone else pre-created
+    under a shared /tmp is not one to put sockets in.
     """
     override = os.environ.get("NEBO_DAEMONS_DIR")
     path = Path(override) if override else Path.home() / ".nebo" / "daemons"
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
-        if (path.stat().st_mode & 0o777) != 0o700:
-            os.chmod(path, 0o700)
-    except OSError:
+        path.mkdir(parents=True, mode=0o700)
+        os.chmod(path, 0o700)  # mkdir's mode is masked by the umask
+    except FileExistsError:
         pass
+    if not hasattr(os, "getuid"):  # Windows: no POSIX ownership or modes
+        return path
+    info = path.stat()
+    if info.st_uid != os.getuid():
+        raise RegistryError(
+            f"nebo's daemon directory {path} is not owned by you (uid "
+            f"{info.st_uid}). Point NEBO_DAEMONS_DIR at a directory of your own."
+        )
+    if info.st_mode & 0o077:
+        raise RegistryError(
+            f"nebo's daemon directory {path} is open to other users (mode "
+            f"{info.st_mode & 0o777:o}); daemon sockets inside it would be too.\n"
+            f"  Run `chmod 700 {path}`, or point NEBO_DAEMONS_DIR elsewhere."
+        )
     return path
 
 
@@ -159,12 +177,26 @@ def _unlink(path: Path | str) -> None:
         pass
 
 
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
+def _answers_as(entry: Entry) -> bool:
+    """Liveness where there is no flock (Windows): the daemon at the entry's
+    address answers /health *as this workspace*.
+
+    Not a pid check on purpose. A crashed daemon leaves its JSON behind and
+    pids are recycled, so "the pid exists" proves nothing — and on Windows
+    ``os.kill(pid, 0)`` is not a probe at all: signal 0 is ``CTRL_C_EVENT``.
+    Only TCP daemons exist without flock (socket mode needs it), so this is
+    one loopback request.
+    """
+    import urllib.request
+
+    if not entry.port:
         return False
+    try:
+        with urllib.request.urlopen(f"{entry.address}/health", timeout=1.0) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return False
+    return isinstance(body, dict) and body.get("workspace_key") == entry.key
 
 
 class Registration:
@@ -250,7 +282,7 @@ def lookup(key: str) -> Optional[Entry]:
     """The live daemon for ``key``, or ``None``."""
     if fcntl is None:
         entry = _read_entry(key)
-        return entry if entry is not None and _pid_alive(entry.pid) else None
+        return entry if entry is not None and _answers_as(entry) else None
     if not _lock_is_held(key):
         return None
     return _read_entry(key)

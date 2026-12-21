@@ -957,18 +957,17 @@ def serve_env(monkeypatch):
 @pytest.fixture
 def fake_launch(monkeypatch, serve_env):
     """Record how the daemon and gateway would be started, start neither."""
-    import uvicorn
-
     calls = {"uvicorn": [], "gateway": [], "gateway_result": (True, "http://localhost:7861")}
 
-    def fake_run(app, **kwargs):
-        calls["uvicorn"].append({"app": app, **kwargs})
+    def fake_run(**kwargs):
+        calls["uvicorn"].append(kwargs)
+        return 0
 
     def fake_ensure(port=None, **kw):
         calls["gateway"].append(port)
         return calls["gateway_result"]
 
-    monkeypatch.setattr(uvicorn, "run", fake_run)
+    monkeypatch.setattr("nebo.server.launch.run_daemon", fake_run)
     monkeypatch.setattr("nebo.server.gateway.ensure_gateway", fake_ensure)
     monkeypatch.setattr("nebo.server.gateway._port_in_use", lambda port: False)
     return calls
@@ -998,7 +997,6 @@ def test_serve_socket_mode_env_and_uds(tmp_path, fake_launch):
     run = fake_launch["uvicorn"][0]
     assert run["uds"] == str(registry.socket_path(key))
     assert "host" not in run and "port" not in run
-    assert run["factory"] is True
     assert os.environ["NEBO_REGISTER"] == "1"
     assert os.environ["NEBO_SOCKET"] == str(registry.socket_path(key))
     assert os.environ["NEBO_LOGDIR"] == ws
@@ -1256,3 +1254,40 @@ def test_no_daemon_error_is_a_clean_message(tmp_path, monkeypatch):
 
 def test_gateway_stop_when_not_running():
     assert "not running" in _run_cli(["gateway", "stop"])
+
+
+def test_daemon_command_never_goes_through_uvicorns_entry_point():
+    """`python -m uvicorn` / `uvicorn.run` delete the socket file on every
+    exit, including a failed start — see nebo/server/launch.py."""
+    from nebo.cli import _daemon_command
+
+    cmd = _daemon_command(["--uds", "/tmp/x.sock"], log_level="warning")
+    assert cmd[1:3] == ["-m", "nebo.server.launch"]
+    assert "uvicorn" not in " ".join(cmd)
+    assert cmd[3:] == ["--uds", "/tmp/x.sock", "--log-level", "warning"]
+
+
+def test_serve_exits_nonzero_when_the_daemon_fails_to_start(tmp_path, fake_launch, monkeypatch):
+    monkeypatch.setattr("nebo.server.launch.run_daemon", lambda **kw: 3)
+    code, _ = _run_cli_with_stderr(["serve", "--logdir", _ws(tmp_path), "--no-cache"])
+    assert code == 3
+
+
+def test_stop_without_flock_never_signals(tmp_path, monkeypatch):
+    """Without a held lock nothing proves the recorded pid is still the
+    daemon, so `nebo stop` names it and leaves the stopping to the user."""
+    from nebo.core import registry
+    from nebo.core.registry import Entry
+
+    ws = _ws(tmp_path)
+    key, name = _names(ws)
+    entry = Entry(key=key, name=name, workspace=ws, pid=4321, port=9001)
+    monkeypatch.setattr(registry, "fcntl", None)
+    monkeypatch.setattr(registry, "lookup", lambda k: entry if k == key else None)
+
+    def never(*a, **k):
+        raise AssertionError("must not signal an unverified pid")
+
+    monkeypatch.setattr(os, "kill", never)
+    out = _run_cli(["stop", "--workspace", ws])
+    assert "4321" in out and "Stopped" not in out

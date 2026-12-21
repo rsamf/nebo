@@ -30,8 +30,11 @@ class Upstream:
     is handed and — unless told to honor `Connection: close` like uvicorn —
     keeps the connection open, so a leaked second request would be seen."""
 
-    def __init__(self, honor_close: bool = True) -> None:
+    def __init__(self, honor_close: bool = True, accept_upgrade: bool = True) -> None:
         self.honor_close = honor_close
+        # False: answer an Upgrade request like a server that doesn't speak
+        # that protocol — an ordinary response on a connection left open.
+        self.accept_upgrade = accept_upgrade
         self.requests: list[dict] = []
         self.server: asyncio.AbstractServer | None = None
 
@@ -58,6 +61,13 @@ class Upstream:
                 self.requests.append(
                     {"method": method, "target": target, "headers": headers, "body": body}
                 )
+                if "upgrade" in headers and not self.accept_upgrade:
+                    writer.write(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n"
+                        b"Content-Length: 9\r\n\r\nforbidden"
+                    )
+                    await writer.drain()
+                    continue
                 if "upgrade" in headers:
                     writer.write(
                         b"HTTP/1.1 101 Switching Protocols\r\n"
@@ -299,6 +309,73 @@ async def test_second_request_on_connection_is_not_forwarded():
         assert [r["target"] for r in a.requests] == ["/one"]
         assert b.requests == []
         writer.close()
+
+
+@pytest.mark.asyncio
+async def test_non_websocket_upgrade_is_an_ordinary_request():
+    """`curl --http2` sends `Upgrade: h2c`. Upgrade is hop-by-hop: it must be
+    dropped, not treated as a licence to splice the connection — a spliced
+    connection would carry the follow-up requests to the first project."""
+    async with running_gateway() as gw, \
+            project("alpha-aaaa", KEY_A, honor_close=False) as a, \
+            project("beta-bbbb", KEY_B, honor_close=False) as b:
+        reader, writer = await asyncio.open_connection("127.0.0.1", gw.port)
+        h2c = "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n"
+        writer.write(get("/p/alpha-aaaa/health", h2c) + get("/p/beta-bbbb/health") + get("/health"))
+        await writer.drain()
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 3)
+        assert head.startswith(b"HTTP/1.1 200")
+        await asyncio.sleep(0.3)
+        assert [r["target"] for r in a.requests] == ["/health"]
+        assert b.requests == []
+        seen = a.requests[0]["headers"]
+        assert "upgrade" not in seen and "http2-settings" not in seen
+        assert seen["connection"] == "close"
+        writer.close()
+
+
+@pytest.mark.asyncio
+async def test_refused_websocket_upgrade_is_not_spliced():
+    """Only a 101 from the daemon makes this a WebSocket. A refusal is
+    relayed and the connection ends; nothing sent afterwards is forwarded."""
+    async with running_gateway() as gw, \
+            project("alpha-aaaa", KEY_A, honor_close=False, accept_upgrade=False) as a:
+        reader, writer = await asyncio.open_connection("127.0.0.1", gw.port)
+        writer.write(get(
+            "/p/alpha-aaaa/stream",
+            "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: k\r\n",
+        ))
+        await writer.drain()
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 3)
+        assert head.startswith(b"HTTP/1.1 403")
+        assert await asyncio.wait_for(reader.readexactly(9), 3) == b"forbidden"
+        writer.write(get("/health"))  # would execute on alpha if spliced
+        await writer.drain()
+        assert await asyncio.wait_for(reader.read(), 3) == b""  # closed, no 2nd response
+        assert [r["target"] for r in a.requests] == ["/stream"]
+        writer.close()
+
+
+@pytest.mark.asyncio
+async def test_websocket_upstream_that_never_answers_gets_502(monkeypatch):
+    monkeypatch.setattr(gw_mod, "UPGRADE_TIMEOUT_S", 0.3)
+    sock = registry.socket_path(KEY_A)
+
+    async def mute(reader, writer):
+        await reader.read()  # accept, never answer
+
+    server = await asyncio.start_unix_server(mute, path=str(sock))
+    reg = Registration.acquire(Entry(
+        key=KEY_A, name="mute-aaaa", workspace="/w", pid=os.getpid(), socket=str(sock),
+    ))
+    try:
+        async with running_gateway() as gw:
+            raw = get("/p/mute-aaaa/stream", "Upgrade: websocket\r\nConnection: Upgrade\r\n")
+            status, _, body = parse(await roundtrip(gw.port, raw))
+    finally:
+        server.close()
+        reg.release()
+    assert status == 502 and json.loads(body)["error"] == "daemon_unreachable"
 
 
 @pytest.mark.asyncio

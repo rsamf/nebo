@@ -60,12 +60,18 @@ def _daemon_answers(address: str) -> bool:
         return False
 
 
-def _process_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-        return True
-    except (OSError, ProcessLookupError):
-        return False
+def _daemon_command(bind_args: list[str], log_level: str = "info") -> list[str]:
+    """The command line that runs one daemon process.
+
+    Goes through nebo.server.launch, never `python -m uvicorn`: uvicorn's
+    own entry points delete the socket file on any exit, including a failed
+    start, which would take out a live daemon's socket (see that module).
+    """
+    return [
+        sys.executable, "-m", "nebo.server.launch",
+        *bind_args,
+        "--log-level", log_level,
+    ]
 
 
 def cmd_serve(args: argparse.Namespace) -> None:
@@ -289,13 +295,7 @@ def cmd_serve(args: argparse.Namespace) -> None:
     if args.daemon:
         # Background mode. Every NEBO_* var (logdir, mode, cache, auth,
         # registration) was written to os.environ above; the child inherits.
-        cmd = [
-            sys.executable, "-m", "uvicorn",
-            "nebo.server.daemon:create_daemon_app",
-            "--factory",
-            *bind_args,
-            "--log-level", "warning",
-        ]
+        cmd = _daemon_command(bind_args, log_level="warning")
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.DEVNULL,
@@ -307,6 +307,18 @@ def cmd_serve(args: argparse.Namespace) -> None:
         # Up = registered (lifespan ran) AND answering (socket bound).
         for _ in range(100):
             entry = registry.lookup(ws_key)
+            if entry is not None and entry.pid != proc.pid:
+                # Another `nebo serve` for this workspace won the start race
+                # between our pre-check and now. Ours has already lost in
+                # its lifespan; theirs is the daemon.
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                print(f"Nebo daemon already running for this workspace (PID {entry.pid})")
+                print(f"  workspace: {entry.workspace}")
+                print(f"  UI: {entry.ui_url}")
+                return
             if entry is not None and _daemon_answers(entry.address):
                 print(f"Nebo daemon started for {where} (PID {proc.pid})")
                 print(workspace_line)
@@ -330,18 +342,12 @@ def cmd_serve(args: argparse.Namespace) -> None:
         print(workspace_line)
         print(ui_line)
         print("Press Ctrl+C to stop.\n")
-        import uvicorn
-        try:
-            uvicorn.run(
-                "nebo.server.daemon:create_daemon_app",
-                factory=True,
-                log_level="info",
-                **bind_kwargs,
-            )
-        except KeyboardInterrupt:
-            pass
-        finally:
-            print("\nNebo daemon stopped.")
+        from nebo.server import launch
+
+        status = launch.run_daemon(log_level="info", **bind_kwargs)
+        print("\nNebo daemon stopped.")
+        if status:
+            sys.exit(status)
 
 
 def _cache_db_info(path: Path) -> dict:
@@ -521,6 +527,15 @@ def cmd_stop(args: argparse.Namespace) -> None:
         entries = [entry]
 
     for entry in entries:
+        if registry.fcntl is None:
+            # No held lock to prove the recorded pid is still this daemon —
+            # and a recycled pid is someone else's process.
+            print(
+                f"{entry.name} is running as PID {entry.pid}; stop it from its "
+                "own terminal (Ctrl+C). `nebo stop` can't verify the PID on "
+                "this platform."
+            )
+            continue
         if _stop_daemon(entry):
             print(f"Stopped {entry.name} (PID {entry.pid})")
         else:
