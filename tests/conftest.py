@@ -6,21 +6,47 @@ Suite-wide invariants:
   daemon-side ingest also persists nothing unless a test opts in.)
 * NEBO_QUIET=1 — suppress the startup banner so pytest's stdout capture
   stays focused on what each test prints.
+* NEBO_NO_DISCOVERY=1 — CLI/MCP calls never resolve a workspace from the
+  cwd, so no test reaches for the repo's own .nebo/ (or a real daemon).
+* NEBO_DAEMONS_DIR — a per-test daemon registry under a short /tmp path
+  (a Unix socket path must fit sun_path; pytest's tmp_path does not), so
+  nothing touches ~/.nebo/daemons.
 """
 
 from __future__ import annotations
 
 import builtins
 import contextlib
+import itertools
+import shutil
 import sys
+import tempfile
+from pathlib import Path
 
 import pytest
 
 
+_daemons_counter = itertools.count()
+
+
+@pytest.fixture(scope="session")
+def _daemons_root():
+    root = Path(tempfile.mkdtemp(prefix="nbt", dir="/tmp"))
+    yield root
+    shutil.rmtree(root, ignore_errors=True)
+
+
 @pytest.fixture(autouse=True)
-def _quiet_nebo(monkeypatch: pytest.MonkeyPatch) -> None:
+def _quiet_nebo(monkeypatch: pytest.MonkeyPatch, _daemons_root: Path) -> None:
     monkeypatch.setenv("NEBO_NO_STORE", "1")
     monkeypatch.setenv("NEBO_QUIET", "1")
+    monkeypatch.setenv("NEBO_NO_DISCOVERY", "1")
+    monkeypatch.setenv(
+        "NEBO_DAEMONS_DIR", str(_daemons_root / str(next(_daemons_counter)))
+    )
+    for var in ("NEBO_WORKSPACE", "NEBO_REGISTER", "NEBO_SOCKET",
+                "NEBO_IDLE_TIMEOUT", "NEBO_GATEWAY_PORT"):
+        monkeypatch.delenv(var, raising=False)
 
 
 @contextlib.contextmanager

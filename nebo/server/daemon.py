@@ -12,6 +12,7 @@ import hashlib
 import json
 import logging
 import os
+import signal
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -33,6 +34,8 @@ from nebo.server.workspace import (
     is_remote_uri,
     normalize_workspace,
     open_workspace,
+    project_name,
+    workspace_key,
 )
 
 logger = logging.getLogger(__name__)
@@ -205,6 +208,21 @@ HEARTBEAT_METRIC = "last_event"
 # Cadence of the always-on heartbeat evaluator task (module-level so tests
 # can monkeypatch it down).
 HEARTBEAT_TICK_S = 1.0
+
+
+def idle_expired(
+    now: float, last_activity: float, ws_clients: int, timeout: float
+) -> bool:
+    """Whether an ``--idle-timeout`` daemon should exit.
+
+    Idle means no HTTP request (``/health`` excepted — listing projects must
+    not keep them alive), no ingest from any source, and no open WebSocket:
+    a browser tab left on a run is a user still watching it. ``timeout <= 0``
+    disables the check.
+    """
+    if timeout <= 0 or ws_clients > 0:
+        return False
+    return (now - last_activity) >= timeout
 
 # Default per-scene frame cap on GET /runs/{id}/actions (`?limit=`).
 # `limit=0` returns full fidelity. A scene frame is ~1.9 KB for a 30-body
@@ -410,6 +428,12 @@ class DaemonState:
         # `_watch` separately controls whether the watcher tails it.
         self.workspace: Optional[Any] = None
         self._watch: bool = True
+        # Monotonic time of the last request or ingest — what --idle-timeout
+        # measures against. `_shutdown` is how an idle daemon asks to stop
+        # (SIGTERM to itself, which uvicorn turns into a graceful exit); it
+        # is an attribute so tests can observe the request instead.
+        self.last_activity: float = time.monotonic()
+        self._shutdown: Any = lambda: os.kill(os.getpid(), signal.SIGTERM)
         # Set by the lifespan when the directory watcher starts. Read-access
         # deep-ingest of shallow (header-only) runs delegates to it.
         self._watcher: Optional[Any] = None
@@ -975,6 +999,7 @@ class DaemonState:
         can't starve concurrent requests for a whole 10k-event chunk.
         """
         _SLICE = 1000
+        self.last_activity = time.monotonic()
         rid = run_id
         for start in range(0, max(len(events), 1), _SLICE):
             chunk = events[start:start + _SLICE]
@@ -1901,6 +1926,34 @@ def create_daemon_app(state: DaemonState | None = None, port: int | None = None)
 
     @asynccontextmanager
     async def lifespan(app):
+        # Claim the workspace before anything else. uvicorn binds only after
+        # lifespan startup, and binding a Unix socket unlinks whatever file
+        # is at that path — so a second daemon must lose HERE, or it would
+        # delete the live daemon's socket on its way to failing.
+        registration = None
+        if os.environ.get("NEBO_REGISTER") and state.workspace is not None:
+            from nebo.core.registry import Entry, Registration
+
+            uri = state.workspace.uri
+            key = workspace_key(uri)
+            sock = os.environ.get("NEBO_SOCKET") or None
+            port_env = os.environ.get("NEBO_DAEMON_PORT")
+            try:
+                from nebo import __version__ as nebo_version
+            except Exception:
+                nebo_version = ""
+            registration = Registration.acquire(Entry(
+                key=key,
+                name=project_name(uri, key),
+                workspace=uri,
+                pid=os.getpid(),
+                socket=sock,
+                port=int(port_env) if (port_env and not sock) else None,
+                host=None if sock else (os.environ.get("NEBO_DAEMON_HOST") or None),
+                started_at=time.time(),
+                version=nebo_version,
+            ))
+
         watcher = None
         watcher_task = None
         if state.workspace is not None and state._watch:
@@ -1949,9 +2002,38 @@ def create_daemon_app(state: DaemonState | None = None, port: int | None = None)
                     pass  # must never die
 
         heartbeat_task = asyncio.create_task(_heartbeat_loop())
+
+        # --idle-timeout: a daemon nobody is using exits on its own, so
+        # agent-started daemons don't accumulate. Restarting is cheap — the
+        # cache persists and historical files stay shallow.
+        idle_task = None
+        idle_timeout = float(os.environ.get("NEBO_IDLE_TIMEOUT") or 0)
+        if idle_timeout > 0:
+            async def _idle_loop():
+                tick = min(5.0, idle_timeout / 4)
+                while True:
+                    await asyncio.sleep(tick)
+                    if idle_expired(
+                        time.monotonic(), state.last_activity,
+                        len(state._ws_clients), idle_timeout,
+                    ):
+                        logger.info(
+                            "nebo daemon idle for %.0fs — shutting down",
+                            idle_timeout,
+                        )
+                        state._shutdown()
+                        return
+            idle_task = asyncio.create_task(_idle_loop())
+
         try:
             yield
         finally:
+            if idle_task is not None:
+                idle_task.cancel()
+                try:
+                    await idle_task
+                except asyncio.CancelledError:
+                    pass
             heartbeat_task.cancel()
             try:
                 await heartbeat_task
@@ -1969,6 +2051,8 @@ def create_daemon_app(state: DaemonState | None = None, port: int | None = None)
                 await watcher_task
             if state.cache is not None:
                 state.cache.close()
+            if registration is not None:
+                registration.release()
 
     app = FastAPI(title="Nebo Daemon Server", lifespan=lifespan)
     app.state.daemon = state
@@ -1995,6 +2079,21 @@ def create_daemon_app(state: DaemonState | None = None, port: int | None = None)
                 await self.cors(scope, receive, send)
 
     app.add_middleware(CORSWithWebSocket)
+
+    class ActivityMiddleware:
+        """Stamps `state.last_activity` for --idle-timeout. Pure ASGI (no
+        per-request task), and blind to /health so that polling a daemon's
+        health — `nebo projects`, a container healthcheck — never counts as
+        someone using it."""
+        def __init__(self, app: ASGIApp) -> None:
+            self.app = app
+
+        async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+            if scope["type"] in ("http", "websocket") and scope.get("path") != "/health":
+                state.last_activity = time.monotonic()
+            await self.app(scope, receive, send)
+
+    app.add_middleware(ActivityMiddleware)
 
     # Optional bearer-token auth, split into independent read/write
     # gates. When the daemon process has NEBO_API_TOKEN set (e.g. as a
@@ -2048,8 +2147,15 @@ def create_daemon_app(state: DaemonState | None = None, port: int | None = None)
 
     @app.get("/health")
     async def health():
+        # Workspace identity lets a client verify it reached the daemon it
+        # meant to — a port or a stale registry entry proves nothing.
+        ws_uri = state.workspace.uri if state.workspace is not None else None
+        ws_key = workspace_key(ws_uri) if ws_uri else None
         return {
             "status": "ok",
+            "workspace": ws_uri,
+            "workspace_key": ws_key,
+            "project": project_name(ws_uri, ws_key) if ws_key else None,
             "timestamp": time.time(),
             "active_run": state.active_run_id,
             "total_runs": len(state.runs),
