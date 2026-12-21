@@ -217,3 +217,8 @@ def test_port_entry_address():
     assert e.address == "http://localhost:9001"
     e2 = Entry(key=KEY, name="n", workspace="/w", pid=1, port=9001, host="10.0.0.5")
     assert e2.address == "http://10.0.0.5:9001"
+
+
+def test_socket_entry_address():
+    e = Entry(key=KEY, name="n", workspace="/w", pid=1, socket="/tmp/Nb/a.sock")
+    assert e.address == "unix://%2Ftmp%2FNb%2Fa.sock"
