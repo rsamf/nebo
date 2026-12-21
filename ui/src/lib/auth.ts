@@ -8,7 +8,13 @@
  * every subsequent request.
  */
 
-const STORAGE_KEY = 'nebo.api_token'
+import { BASE_PATH } from './base'
+
+// Behind the gateway every project shares one origin, and therefore one
+// localStorage — so the token is keyed by the project's mount path, or a
+// token saved for one project would be sent to all of them. At the site
+// root (a lone daemon, a Space) the key is unchanged.
+const STORAGE_KEY = BASE_PATH ? `nebo.api_token:${BASE_PATH}` : 'nebo.api_token'
 
 let cached: string | null = null
 

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { BASE_PATH } from '@/lib/base'
 import { parseRef } from '@/lib/refs'
 
 /**
@@ -169,5 +170,5 @@ export function buildEmbeddedUrl(spec: EmbeddedUrlSpec): string {
   if (spec.dag) params.set('dag', '')
   if (spec.flat) params.set('flat', '')
   if (spec.node) params.set('node', spec.node)
-  return `${window.location.origin}/?${params.toString()}`
+  return `${window.location.origin}${BASE_PATH}/?${params.toString()}`
 }

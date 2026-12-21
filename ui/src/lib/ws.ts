@@ -1,4 +1,5 @@
 import { getAuthToken } from './auth'
+import { BASE_PATH } from './base'
 import type { TreeData } from './api'
 
 export type WsMessage = WsBatchEvent | WsTreeUpdatedEvent
@@ -42,7 +43,7 @@ export class WebSocketManager {
   constructor(url?: string) {
     const loc = window.location
     const wsProto = loc.protocol === 'https:' ? 'wss:' : 'ws:'
-    let resolved = url ?? `${wsProto}//${loc.host}/stream`
+    let resolved = url ?? `${wsProto}//${loc.host}${BASE_PATH}/stream`
     // The daemon's WS gate accepts the token via `?token=…` because
     // browsers can't attach custom headers on a WebSocket handshake.
     if (!url) {

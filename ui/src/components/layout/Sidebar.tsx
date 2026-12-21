@@ -1,4 +1,5 @@
 import { useStore } from '@/store'
+import { BASE_PATH } from '@/lib/base'
 import { RunList } from '@/components/runs/RunList'
 import { SettingsPanel } from './SettingsPanel'
 import { Link2, Link2Off } from 'lucide-react'
@@ -12,7 +13,7 @@ export function Sidebar() {
       {/* Header */}
       <div className="flex items-center justify-between px-4 py-3 border-b border-sidebar-border">
         <div className="flex items-center gap-2">
-          <img src="/favicon.png" alt="" className="h-5 w-5" />
+          <img src={`${BASE_PATH}/favicon.png`} alt="" className="h-5 w-5" />
           <h1 className="text-lg font-semibold text-sidebar-foreground">Nebo</h1>
         </div>
         <div className="flex items-center gap-1">

@@ -1,7 +1,9 @@
 import { authHeaders, getAuthToken, setUnauthorized } from './auth'
+import { BASE_PATH } from './base'
 import { parseRef, type NeboRef } from './refs'
 
-const BASE = ''
+// '' at the site root, '/p/<project>' behind the gateway — see lib/base.ts.
+const BASE = BASE_PATH
 
 function noteAuthStatus(status: number): void {
   // 401 means the daemon enforces auth and our token (if any) didn't
