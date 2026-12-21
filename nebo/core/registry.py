@@ -42,12 +42,6 @@ _KEY_RE = re.compile(r"^[0-9a-f]{16}$")
 DEFAULT_GATEWAY_PORT = 7861
 
 
-def gateway_port() -> int:
-    """The TCP port the browser gateway listens on (``NEBO_GATEWAY_PORT``)."""
-    return int(os.environ.get("NEBO_GATEWAY_PORT") or DEFAULT_GATEWAY_PORT)
-_LOOPBACK_HOSTS = {None, "", "localhost", "127.0.0.1", "0.0.0.0", "::", "::1"}
-
-
 class RegistryError(RuntimeError):
     """The registry cannot be used as configured."""
 
@@ -285,3 +279,116 @@ def find_by_name(name: str) -> Optional[Entry]:
         if entry.name == name:
             return entry
     return None
+
+
+# ── The browser gateway's own claim ──────────────────────────────────────
+
+
+def gateway_port() -> int:
+    """The TCP port the browser gateway is (or will be) listening on.
+
+    A running gateway's actual port wins over ``NEBO_GATEWAY_PORT``, so the
+    URLs nebo prints stay right when someone started it on another port.
+    """
+    info = gateway_info()
+    if info and info.get("port"):
+        return int(info["port"])
+    return int(os.environ.get("NEBO_GATEWAY_PORT") or DEFAULT_GATEWAY_PORT)
+
+
+class GatewayRunningError(RegistryError):
+    """Another live gateway already fronts this registry directory."""
+
+    def __init__(self, info: dict) -> None:
+        self.info = info
+        where = f" on port {info['port']}" if info.get("port") else ""
+        pid = f" (pid {info['pid']})" if info.get("pid") else ""
+        super().__init__(f"a nebo gateway is already running{where}{pid}")
+
+
+def _gateway_lock_path() -> Path:
+    return daemons_dir() / "gateway.lock"
+
+
+def gateway_info() -> Optional[dict]:
+    """``{pid, host, port}`` of the live gateway, or ``None``.
+
+    Same contract as the daemon entries: the held flock is the liveness
+    signal, the file's contents only describe the holder.
+    """
+    if fcntl is None:
+        return None
+    try:
+        f = open(_gateway_lock_path(), "r")
+    except OSError:
+        return None
+    try:
+        try:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError:
+            try:
+                info = json.loads(f.read() or "{}")
+            except ValueError:
+                info = {}
+            return info if isinstance(info, dict) else {}
+        fcntl.flock(f, fcntl.LOCK_UN)
+        return None
+    finally:
+        f.close()
+
+
+class GatewayLock:
+    """The gateway's single-owner claim. ``publish`` records its address
+    once the listening socket is actually bound."""
+
+    def __init__(self) -> None:
+        self._file: Any = None
+
+    @classmethod
+    def acquire(cls) -> "GatewayLock":
+        lock = cls()
+        if fcntl is None:
+            return lock
+        f = open(_gateway_lock_path(), "a+")
+        deadline = time.monotonic() + _ACQUIRE_RETRY_S
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    f.seek(0)
+                    try:
+                        info = json.loads(f.read() or "{}")
+                    except ValueError:
+                        info = {}
+                    f.close()
+                    raise GatewayRunningError(info if isinstance(info, dict) else {}) from None
+                time.sleep(0.02)
+        f.seek(0)
+        f.truncate()
+        f.flush()
+        lock._file = f
+        return lock
+
+    def publish(self, host: str, port: int) -> None:
+        if self._file is None:
+            return
+        self._file.seek(0)
+        self._file.truncate()
+        json.dump({"pid": os.getpid(), "host": host, "port": port}, self._file)
+        self._file.flush()
+
+    def release(self) -> None:
+        if self._file is None:
+            return
+        try:
+            self._file.seek(0)
+            self._file.truncate()
+            self._file.flush()
+            fcntl.flock(self._file, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        self._file.close()
+        self._file = None
+_LOOPBACK_HOSTS = {None, "", "localhost", "127.0.0.1", "0.0.0.0", "::", "::1"}
