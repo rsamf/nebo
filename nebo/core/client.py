@@ -26,6 +26,13 @@ from typing import Any, Optional
 
 import msgpack
 
+from nebo.core.unixhttp import (
+    UnixHTTPConnection,
+    is_unix_url,
+    parse_unix_url,
+    urlopen as _urlopen,
+)
+
 
 logger = logging.getLogger(__name__)
 
@@ -143,11 +150,20 @@ class NetworkTransport:
         # fast. Use the longer timeout whenever a token is in play, since
         # that's the remote-target signal.
         self._conn_timeout = 30.0 if api_token else 5.0
-        parts = urllib.parse.urlsplit(self._base_url)
-        self._conn_scheme = parts.scheme or "http"
-        self._conn_host = parts.hostname or "localhost"
-        self._conn_port = parts.port
-        self._conn_prefix = parts.path.rstrip("/")
+        # A socket-mode daemon's address is unix://<encoded socket path>;
+        # urlsplit would lowercase that path, so it is parsed separately.
+        self._conn_socket: Optional[str] = None
+        if is_unix_url(self._base_url):
+            self._conn_socket, self._conn_prefix = parse_unix_url(self._base_url)
+            self._conn_scheme = "unix"
+            self._conn_host = "localhost"
+            self._conn_port = None
+        else:
+            parts = urllib.parse.urlsplit(self._base_url)
+            self._conn_scheme = parts.scheme or "http"
+            self._conn_host = parts.hostname or "localhost"
+            self._conn_port = parts.port
+            self._conn_prefix = parts.path.rstrip("/")
         # Backpressure: approximate bytes across queue + buffer + fallback.
         # Over budget, incoming non-structural events are dropped (progress
         # first, at 90%) instead of growing RSS without bound while the
@@ -207,7 +223,7 @@ class NetworkTransport:
         req = urllib.request.Request(url, data=b"", method="POST")
         req.add_header("Content-Type", "application/json")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _urlopen(req, timeout=timeout) as resp:
                 return resp.status == 200
         except Exception:
             return False
@@ -222,7 +238,7 @@ class NetworkTransport:
             req = urllib.request.Request(f"{self._base_url}/health", method="GET")
             for k, v in self._auth_headers().items():
                 req.add_header(k, v)
-            with urllib.request.urlopen(req, timeout=2.0) as resp:
+            with _urlopen(req, timeout=2.0) as resp:
                 if resp.status == 200:
                     try:
                         body = json.loads(resp.read().decode("utf-8"))
@@ -525,6 +541,9 @@ class NetworkTransport:
     def _connection(self) -> http.client.HTTPConnection:
         """This thread's persistent keep-alive connection."""
         conn = getattr(self._conn_local, "conn", None)
+        if conn is None and self._conn_socket is not None:
+            conn = UnixHTTPConnection(self._conn_socket, timeout=self._conn_timeout)
+            self._conn_local.conn = conn
         if conn is None:
             conn_cls = (
                 http.client.HTTPSConnection
@@ -708,7 +727,7 @@ class NetworkTransport:
         try:
             url = f"{self._base_url}{path}"
             req = urllib.request.Request(url, method="GET")
-            with urllib.request.urlopen(req, timeout=5.0) as resp:
+            with _urlopen(req, timeout=5.0) as resp:
                 if resp.status == 200:
                     return json.loads(resp.read().decode("utf-8"))
         except Exception:

@@ -15,6 +15,8 @@ class Mode(enum.Enum):
 _URL_RE = re.compile(r"^(https?|wss?)://", re.IGNORECASE)
 _HOST_PORT_RE = re.compile(r"^[A-Za-z0-9._-]+:\d+(/.*)?$")
 _BUCKET_RE = re.compile(r"^hf://", re.IGNORECASE)
+_UNIX_RE = re.compile(r"^unix://", re.IGNORECASE)
+_DAEMON_SCHEME = "daemon://"
 
 DEFAULT_FILE_URI = ".nebo/"
 
@@ -27,12 +29,20 @@ def resolve_uri(uri: Optional[str]) -> tuple[Mode, str]:
       * http(s)://... -> network mode, dest = uri as-given.
       * ws(s)://... -> ValueError (no websocket transport here).
       * hf://... -> ValueError (buckets are a daemon-side concern).
+      * unix://<encoded socket path> -> network mode over a Unix socket (a
+        socket-mode daemon's address, see nebo.core.unixhttp).
+      * daemon:// / daemon:///path/to/.nebo -> network mode, to whichever
+        daemon is serving that workspace right now (looked up once, here).
       * host:port[/path] (no leading slash, no scheme) -> network mode,
         dest = "http://" + uri.
       * Anything else -> file mode at the given path.
     """
     if not uri:
         return Mode.FILE, DEFAULT_FILE_URI
+    if _UNIX_RE.match(uri):
+        return Mode.NETWORK, uri
+    if uri.lower().startswith(_DAEMON_SCHEME):
+        return Mode.NETWORK, resolve_daemon_uri(uri)
     if _URL_RE.match(uri):
         scheme = uri.split("://", 1)[0].lower()
         if scheme in ("ws", "wss"):
@@ -53,3 +63,37 @@ def resolve_uri(uri: Optional[str]) -> tuple[Mode, str]:
     if _HOST_PORT_RE.match(uri):
         return Mode.NETWORK, f"http://{uri}"
     return Mode.FILE, uri
+
+
+def resolve_daemon_uri(uri: str) -> str:
+    """Turn ``daemon://[workspace]`` into the address of the daemon serving it.
+
+    A socket-mode daemon has no port to name, so the SDK addresses it by
+    workspace: ``daemon:///abs/path/.nebo`` names one explicitly, a bare
+    ``daemon://`` means the ambient workspace (``NEBO_WORKSPACE``, else the
+    nearest ``.nebo/`` at or above the cwd). The registry lookup happens once,
+    at init — a run keeps the address it started with.
+    """
+    from nebo.core import registry
+    from nebo.server.workspace import (
+        normalize_workspace,
+        resolve_workspace,
+        workspace_key,
+    )
+
+    target = uri[len(_DAEMON_SCHEME):]
+    workspace = normalize_workspace(target) if target else resolve_workspace()
+    if workspace is None:
+        raise ValueError(
+            f"nebo.init(uri={uri!r}): no nebo workspace found here (no .nebo/ "
+            "at or above the current directory). Name one explicitly: "
+            "daemon:///path/to/.nebo"
+        )
+    entry = registry.lookup(workspace_key(workspace))
+    if entry is None:
+        raise ValueError(
+            f"nebo.init(uri={uri!r}): no nebo daemon is serving {workspace}. "
+            "Start one that accepts network runs with `nebo serve --remote` "
+            "in that project."
+        )
+    return entry.address

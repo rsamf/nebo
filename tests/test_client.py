@@ -1039,3 +1039,86 @@ class TestPersistentReconnect:
         assert attempts["n"] >= 3  # kept retrying past the old 5-attempt cap
         assert [e["message"] for e in sent] == ["queued while down"]
         assert client._fallback_buffer == []
+
+
+from nebo.core.client import NetworkTransport
+
+
+class TestUnixSocketTransport:
+    """Network mode against a socket-mode daemon (`unix://…`)."""
+
+    @staticmethod
+    def _daemon(mode: str = "remote-ephemeral"):
+        import json
+
+        from tests.unixserver import unix_http_server
+
+        def respond(seen):
+            if seen["path"] == "/health":
+                body = json.dumps({"status": "ok", "mode": mode}).encode()
+            else:
+                body = b'{"ok": true}'
+            return 200, {"Content-Type": "application/json"}, body
+
+        return unix_http_server(respond)
+
+    def test_transport_posts_events_over_socket(self) -> None:
+        import msgpack
+
+        from nebo.core.unixhttp import unix_url
+
+        with self._daemon() as (sock, seen):
+            client = NetworkTransport(
+                base_url=unix_url(sock), run_id="r1", flush_interval=0.01,
+                api_token="tok",
+            )
+            assert client.connect() is True
+            client.send_event({"type": "text", "data": {"message": "over a socket"}})
+            assert client.flush(timeout=5.0)
+            client.disconnect()
+
+        posts = [r for r in seen.requests if r["method"] == "POST"]
+        assert posts, "no event batch reached the daemon"
+        assert posts[0]["path"] == "/events?run_id=r1"
+        assert posts[0]["headers"]["content-type"] == "application/msgpack"
+        assert posts[0]["headers"]["x-nebo-token"] == "tok"
+        unpacker = msgpack.Unpacker(raw=False)
+        unpacker.feed(b"".join(p["body"] for p in posts))
+        events = list(unpacker)
+        assert {"type": "text", "data": {"message": "over a socket"}} in [
+            {"type": e["type"], "data": e["data"]} for e in events
+        ]
+
+    def test_events_ride_one_keepalive_connection(self) -> None:
+        from nebo.core.unixhttp import UnixHTTPConnection, unix_url
+
+        with self._daemon() as (sock, _):
+            client = NetworkTransport(base_url=unix_url(sock))
+            conn = client._connection()
+            assert isinstance(conn, UnixHTTPConnection)
+            assert conn.socket_path == sock
+            assert client._connection() is conn
+
+    def test_connect_reads_health_mode_over_socket(self) -> None:
+        from nebo.core.unixhttp import unix_url
+
+        with self._daemon(mode="local") as (sock, _):
+            client = NetworkTransport(base_url=unix_url(sock))
+            assert client.connect() is False
+            assert client._fatal is True
+            assert "local-only mode" in client._policy_error
+
+    def test_get_over_socket(self) -> None:
+        from nebo.core.unixhttp import unix_url
+
+        with self._daemon() as (sock, seen):
+            client = NetworkTransport(base_url=unix_url(sock))
+            assert client.get("/runs/r1") == {"ok": True}
+        assert seen.requests[-1]["path"] == "/runs/r1"
+
+    def test_missing_socket_is_a_plain_failed_connect(self, tmp_path) -> None:
+        from nebo.core.unixhttp import unix_url
+
+        client = NetworkTransport(base_url=unix_url(tmp_path / "gone.sock"))
+        assert client.connect() is False
+        assert not getattr(client, "_fatal", False)
