@@ -14,7 +14,7 @@ subcommands:
 
 .. code-block:: bash
 
-    nebo serve                       # start the daemon (port 7861)
+    nebo serve                       # start this project's daemon
     nebo runs list                   # list runs
     nebo metrics get train --name train/loss --values-only
     nebo alerts set --title "loss spiked" --condition "train/loss > 5"
@@ -24,17 +24,34 @@ Connection options
 ******************
 
 Every command that talks to a daemon accepts the same connection flags.
-Values resolve in this order: explicit flag → environment variable →
-default.
+With none given, a command finds **its project's daemon by itself**: it
+walks up from the current directory to the nearest ``.nebo/`` and looks
+that workspace up in the daemon registry (see `Projects and the
+gateway`_). Run ``nebo runs list`` from anywhere inside a project and it
+reaches that project's daemon — no port to remember.
+
+Values resolve in this order: explicit flags (``--url``, ``--port``,
+``--workspace``) → environment (``NEBO_CLI_URL``, ``NEBO_CLI_PORT``,
+``NEBO_WORKSPACE``) → the workspace owning the current directory →
+``http://localhost:7861``. If a workspace is found but no daemon is
+serving it, the command fails with an error naming the workspace — it
+never falls back to whatever happens to be listening on port 7861.
 
 .. option:: --url <url>
 
-    Daemon URL (overrides ``--port``). Default: ``NEBO_CLI_URL`` env or
-    ``http://localhost:7861``.
+    Daemon URL (overrides ``--port`` and ``--workspace``). Default:
+    ``NEBO_CLI_URL`` env.
 
 .. option:: --port <port>
 
-    Daemon port. Default: ``NEBO_CLI_PORT`` env or ``7861``.
+    Daemon TCP port on localhost, for a daemon started with
+    ``nebo serve --port``. Default: ``NEBO_CLI_PORT`` env.
+
+.. option:: --workspace <dir-or-uri>
+
+    The workspace whose daemon to use — a ``.nebo`` directory or an
+    ``hf://`` URI. Default: ``NEBO_WORKSPACE`` env, else the nearest
+    ``.nebo/`` at or above the current directory.
 
 .. option:: --api-token <token>
 
@@ -62,25 +79,50 @@ WebSocket.
 
 .. code-block:: bash
 
-    nebo serve                                  # foreground, ./.nebo watched
+    nebo serve                                  # foreground, this project
     nebo serve -d --logdir ~/experiments/.nebo  # background daemon
+    nebo serve --port 7861                      # direct mode: one daemon, UI at /
 
-.. option:: --host <host>
+By default the daemon listens on a **Unix socket**, not a TCP port, so
+any number of projects can each run their own daemon on one machine.
+The UI is served through the gateway at
+``http://localhost:7861/p/<project>/`` — ``nebo serve`` prints the exact
+URL. See `Projects and the gateway`_.
 
-    Host to bind (default: ``localhost``).
+Starting a daemon for a workspace that already has one is not an error:
+``nebo serve`` reports the running daemon's PID and URL and exits 0.
 
 .. option:: --port <port>
 
-    Port to bind (default: ``7861``).
+    **Direct mode.** Bind this TCP port and serve the UI at its root,
+    with no gateway — one daemon, one port. This is what containers and
+    Hugging Face Spaces use. Default: none (socket mode).
+
+.. option:: --host <host>
+
+    Direct mode: the interface to bind (implies ``--port 7861`` unless
+    given). Default: none (socket mode).
+
+.. option:: --no-gateway
+
+    Socket mode only: don't auto-start the browser gateway.
+
+.. option:: --idle-timeout <seconds>
+
+    Exit after this long with no requests, no ingest, and no open
+    browser tab (default: never). Health checks don't count as activity.
+    Restarting is cheap, so this suits daemons started by agents. Env:
+    ``NEBO_IDLE_TIMEOUT``.
 
 .. option:: --daemon, -d
 
-    Run in the background. The PID is written to ``~/.nebo/server.pid``.
+    Run in the background.
 
 .. option:: --logdir <dir-or-uri>
 
-    The daemon's **workspace root** (default: ``./.nebo``) in every mode:
-    it anchors the SQLite cache, the run-tree ``meta/`` directory, and the
+    The daemon's **workspace root**, in every mode. Default:
+    ``NEBO_WORKSPACE``, else the nearest ``.nebo/`` at or above the
+    current directory, else ``./.nebo``. It anchors the SQLite cache, the run-tree ``meta/`` directory, and the
     default ``--remote`` directory. It is also the location the watcher
     tails for ``.nebo`` files written by SDK file-mode runs (ingested as
     they grow, resuming across restarts).
@@ -302,7 +344,8 @@ nebo status
 
 .. program:: nebo status
 
-Show daemon health and recent runs. Accepts the shared
+Show which daemon the current directory resolves to — project name,
+workspace, UI URL — and its recent runs. Accepts the shared
 `connection options`_.
 
 nebo stop
@@ -310,11 +353,69 @@ nebo stop
 
 .. program:: nebo stop
 
-Stop a running daemon.
+Stop this workspace's daemon.
+
+.. option:: --workspace <dir-or-uri>
+
+    Workspace whose daemon to stop. Default: ``NEBO_WORKSPACE`` env,
+    else the nearest ``.nebo/`` at or above the current directory.
+
+.. option:: --all
+
+    Stop every nebo daemon running on this machine.
+
+nebo projects
+=============
+
+.. program:: nebo projects
+
+List the nebo daemons running on this machine — project name, workspace,
+PID and UI URL — and whether the gateway is up.
+
+.. option:: --json
+
+    Emit machine-readable JSON.
+
+nebo gateway
+============
+
+.. program:: nebo gateway
+
+Run the browser gateway in the foreground, or stop the running one with
+``nebo gateway stop``. You rarely need this: ``nebo serve`` starts a
+gateway automatically, and that one exits by itself a minute after the
+last daemon stops.
+
+.. option:: --host <host>
+
+    Interface to bind (default: ``localhost``). ``--host 0.0.0.0`` lets
+    another device — a phone on the same network — open your projects.
+    **This exposes every running project on that network**; set
+    ``--api-token`` on daemons that shouldn't be readable.
 
 .. option:: --port <port>
 
-    Port of the daemon to stop (default: ``7861``).
+    Port (default: ``NEBO_GATEWAY_PORT`` env or ``7861``).
+
+Projects and the gateway
+========================
+
+Each daemon serves one **workspace** (its ``--logdir``). Daemons register
+under ``~/.nebo/daemons/`` (``NEBO_DAEMONS_DIR``), keyed by workspace, and
+normally listen on a Unix socket there. Three things follow:
+
+* **No port conflicts.** Two projects never compete for a port, and
+  ``nebo serve`` in one project is never blocked by another's daemon.
+* **Commands find the right daemon.** The CLI and the MCP bridge resolve
+  the workspace from the current directory and dial its socket directly.
+* **One URL for the browser.** The gateway holds port 7861:
+  ``http://localhost:7861/`` lists the running projects and
+  ``/p/<project>/`` is each project's UI and API. A project's name is its
+  directory name plus a short hash, so the URL is stable across restarts.
+
+A daemon started with ``--port`` skips all of this and serves directly on
+that port, exactly as before — the right shape for a container or a
+published Space.
 
 nebo load
 =========
@@ -339,15 +440,23 @@ nebo mcp / nebo mcp-stdio
 
 ``nebo mcp`` prints an MCP server config block for Claude Code (or any
 MCP client); ``nebo mcp-stdio`` is the stdio transport that config
-invokes.
+invokes. The config pins the project's workspace (``NEBO_WORKSPACE``)
+rather than a port, and the bridge looks the daemon up on every call —
+so it keeps working across daemon restarts.
 
 .. code-block:: bash
 
     nebo mcp >> .mcp.json            # or paste into your client config
 
+.. option:: --workspace <dir-or-uri>
+
+    Workspace to pin in the config (default: the one owning the current
+    directory).
+
 .. option:: --port <port>
 
-    Daemon port to embed in the MCP config (default: ``7861``).
+    Pin the bridge to a daemon on this TCP port instead (for a daemon
+    started with ``nebo serve --port``).
 
 nebo skills
 ===========

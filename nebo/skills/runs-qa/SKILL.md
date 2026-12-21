@@ -11,10 +11,21 @@ nebo UI via the same CLI.
 
 ## Precondition
 
-The nebo daemon must be running:
+The project's nebo daemon must be running. Start it from the project
+directory:
 
     nebo serve            # foreground
     nebo serve --daemon   # background
+
+Each project has its own daemon, and every `nebo` command finds the right
+one from the current directory (the nearest `.nebo/` at or above it) — so
+**run `nebo` commands from inside the project**. There is no port to pass.
+Starting a daemon that is already running is harmless: it reports the
+existing one and exits 0. `nebo status` shows which daemon you are talking
+to and the URL of its UI; `nebo projects` lists every daemon on the machine.
+
+If you start a daemon just for your own use, prefer
+`nebo serve --daemon --idle-timeout 1800` so it exits once you are done.
 
 The `nebo` CLI must be on `$PATH`. No MCP configuration required.
 
@@ -39,7 +50,7 @@ In **file mode** (default — SDK writes .nebo files directly):
 
 In **network mode** (SDK pushes events to a running daemon):
 
-    nebo: connected to http://localhost:7861
+    nebo: connected to unix://%2Fhome%2Fme%2F.nebo%2Fdaemons%2F1a2b….sock
     run_id=abc123def456
 
 Either way, extract the 12-char hex id from the `run_id=...` line. If the user
@@ -366,8 +377,10 @@ point for further exploration.
 
 Every read/write subcommand accepts:
 
-- `--url <url>` — daemon URL (defaults to `NEBO_CLI_URL` env or `http://localhost:7861`).
-- `--port <N>` — daemon port if the daemon isn't at the default.
+- `--workspace <dir>` — use the daemon serving this `.nebo` directory
+  instead of the one owning the current directory.
+- `--url <url>` — a daemon URL, e.g. a remote one (defaults to `NEBO_CLI_URL` env).
+- `--port <N>` — a daemon started with `nebo serve --port N`.
 - `--api-token <token>` — required if the daemon was started with
   `nebo serve --api-token <X>` and read access is gated.
 

@@ -314,6 +314,12 @@ Initialization
         * An HTTP URL (``"http://localhost:7861"``, ``"https://my-space.hf.space"``)
           or bare ``"host:port"`` — **network mode**. Events are POSTed
           to the daemon via ``NetworkTransport``.
+        * ``"daemon://"`` or ``"daemon:///path/to/.nebo"`` — **network
+          mode, addressed by workspace**: the daemon currently serving
+          that workspace (bare ``daemon://`` = the workspace owning the
+          current directory). This is how to reach a daemon that listens
+          on a Unix socket and so has no port. ``"unix://<encoded socket
+          path>"`` names a socket directly.
 
         Overridable via the ``NEBO_URI`` environment variable.
 
@@ -476,26 +482,29 @@ Commands
 
     .. code-block:: console
 
-        $ nebo serve [--host HOST] [--port PORT] [-d] [--no-store]
-                     [--store-dir DIR] [--api-token TOKEN]
+        $ nebo serve [--logdir DIR] [-d] [--port PORT] [--host HOST]
+                     [--idle-timeout SECONDS] [--no-gateway]
+                     [--api-token TOKEN]
                      [--read public|private] [--write public|private]
 
-    ``--host``
-        Host to bind (default: ``localhost``).
+    By default the daemon listens on a Unix socket and its UI is served
+    by the gateway at ``http://localhost:7861/p/<project>/``, so every
+    project can run its own daemon. See :doc:`cli` for the full flag
+    list.
 
-    ``--port``
-        Port to bind (default: ``7861``).
+    ``--logdir DIR``
+        The workspace to serve (default: the nearest ``.nebo/`` at or
+        above the current directory, else ``./.nebo``).
+
+    ``--port``, ``--host``
+        Direct mode: bind TCP and serve the UI at the root of that port,
+        with no gateway (containers, Spaces).
 
     ``-d``, ``--daemon``
         Run in background (daemon mode).
 
-    ``--no-store``
-        Disable ``.nebo`` file storage globally.
-
-    ``--store-dir DIR``
-        Directory for ``.nebo`` files (default: ``./.nebo``). Sets
-        ``NEBO_STORE_DIR``. Useful when hosting on Hugging Face Spaces
-        where the persistent volume mounts at ``/data``.
+    ``--idle-timeout SECONDS``
+        Exit after this long without activity (default: never).
 
     ``--api-token TOKEN``
         Require this token on API requests. Sets ``NEBO_API_TOKEN``.
@@ -515,14 +524,30 @@ Commands
 
     .. code-block:: console
 
-        $ nebo status [--port PORT]
+        $ nebo status [--workspace DIR | --port PORT | --url URL]
 
 ``stop``
-    Stop the daemon.
+    Stop this workspace's daemon, or every daemon with ``--all``.
 
     .. code-block:: console
 
-        $ nebo stop [--port PORT]
+        $ nebo stop [--workspace DIR] [--all]
+
+``projects``
+    List the nebo daemons running on this machine.
+
+    .. code-block:: console
+
+        $ nebo projects [--json]
+
+``gateway``
+    Run (or stop) the browser gateway that serves every project from
+    port 7861. Started automatically by ``nebo serve``.
+
+    .. code-block:: console
+
+        $ nebo gateway [--host HOST] [--port PORT]
+        $ nebo gateway stop
 
 ``text ls``
     View text entries from runs. Each entry prints as
@@ -554,10 +579,11 @@ Commands
 
     .. code-block:: console
 
-        $ nebo mcp
+        $ nebo mcp [--workspace DIR | --port PORT]
 
 ``mcp-stdio``
-    Run the MCP stdio bridge (used internally).
+    Run the MCP stdio bridge (used internally). Without ``--port`` it
+    resolves the project's daemon on every call.
 
     .. code-block:: console
 
@@ -816,7 +842,29 @@ SDK-side (read by ``nb.init()``):
     Token sent on every network-mode request as the ``X-Nebo-Token``
     header. Required when the target daemon enforces auth.
 
+CLI / MCP discovery:
+
+``NEBO_WORKSPACE``
+    The workspace whose daemon CLI and MCP calls should use, instead of
+    the one owning the current directory. Also the default ``--logdir``
+    for ``nebo serve``.
+
+``NEBO_NO_DISCOVERY``
+    Set to ``1`` to never resolve a workspace from the current directory
+    (CI, tests, embedders).
+
+``NEBO_DAEMONS_DIR``
+    Where daemons register and place their sockets (default:
+    ``~/.nebo/daemons``). Must be short enough for a Unix socket path.
+
+``NEBO_GATEWAY_PORT``
+    The browser gateway's port (default: ``7861``).
+
 Daemon-side (read by ``nebo serve``):
+
+``NEBO_IDLE_TIMEOUT``
+    Seconds of inactivity after which the daemon exits. Set by
+    ``nebo serve --idle-timeout``.
 
 ``NEBO_LOGDIR``
     The daemon's workspace root (watched location, cache anchor, and

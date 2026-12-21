@@ -18,7 +18,8 @@ uv run pytest tests/ -v         # full test suite (CI matrix: 3.10, 3.11, 3.12)
 uv run pytest tests/test_decorators.py -v         # single file
 uv run pytest tests/test_decorators.py::test_bare_decorator -v   # single test
 uv run nebo --help              # CLI entry point (defined in nebo/cli.py: main)
-uv run nebo serve               # start daemon (port 7861)
+uv run nebo serve               # start this workspace's daemon (Unix socket; UI via the gateway on 7861)
+uv run nebo serve --port 7861   # direct mode: one daemon on TCP, UI at / (what `npm run dev` proxies to by default)
 uv run python examples/basic_pipeline.py   # run a pipeline (SDK auto-connects to the daemon)
 ```
 
@@ -27,12 +28,12 @@ uv run python examples/basic_pipeline.py   # run a pipeline (SDK auto-connects t
 ```bash
 cd ui
 npm install
-npm run dev      # Vite dev server, proxies /health /events /runs /graph /text /nodes /resolve /stream → localhost:7861
+npm run dev      # Vite dev server, proxies /health /events /runs /graph /text /nodes /resolve /stream → $NEBO_DEV_TARGET (default localhost:7861)
 npm run build    # tsc -b && vite build
 npm run lint     # eslint
 ```
 
-The dev UI only works when `nebo serve` is running on port 7861.
+The dev proxy targets `NEBO_DEV_TARGET` (default `http://localhost:7861`). Since 7861 is normally the gateway, either run a direct daemon (`nebo serve --port 7861`) or point at a project: `NEBO_DEV_TARGET=http://localhost:7861/p/<project> npm run dev`.
 
 ## Architecture
 
@@ -46,7 +47,7 @@ on `nb.init()` (or `NEBO_URI`):
   `nebo/core/transport.py:FileTransport`. No daemon required. Each
   run lives at `<uri>/<timestamp>_<run_id>.nebo`.
 - **Network mode** (`uri="http://…"` or `host:port`): the SDK pushes
-  events to a long-lived FastAPI daemon (`nebo serve`, port 7861) via
+  events to a long-lived FastAPI daemon (`nebo serve`) via
   `nebo/core/client.py:NetworkTransport`. The daemon fans events out
   to the web UI (WebSocket at `/stream`) and MCP tools.
 
@@ -167,6 +168,89 @@ will never be accepted. A mid-run `409 daemon_local_only` (daemon
 restarted into local mode) is treated as fatal — the transport stops
 retrying, drops its buffer, and logs once — whereas ordinary connection
 failures keep the retry-forever-with-backoff behavior.
+
+### Projects: socket daemons, the registry, the gateway
+
+Any number of daemons run on one host, one per workspace, with no port
+bookkeeping. Identity is the cache's: `workspace_key(logdir) =
+sha1(normalize_workspace(logdir))[:16]` (`nebo/server/workspace.py`) — one
+key, three consumers (cache db, registry, discovery). Don't invent a second.
+
+- **Registry** (`nebo/core/registry.py`, stdlib-only, imports nothing from
+  `nebo.server`): `~/.nebo/daemons/` (`NEBO_DAEMONS_DIR`, mode 0700 — uvicorn
+  chmods its sockets 0666, so the directory is the access control) holds
+  `<key>.lock` (exclusive flock for the daemon's life), `<key>.json` (the
+  `Entry`: pid, name, workspace, socket|port) and `<key>.sock`. **Liveness is
+  the held lock, never the files** — the kernel drops it on death, so a crash
+  can't wedge a restart and nothing probes ports or pids. The lock is on its
+  own file because the json is replaced atomically. Readers probe with a
+  momentary shared lock, so `Registration.acquire` retries for 0.5 s before
+  concluding a real daemon holds it; `list_live()` sweeps dead daemons' files
+  *while holding that shared lock*, so it can't delete a starting daemon's
+  entry. There is no `~/.nebo/server.pid`.
+- **Socket mode is the default.** Plain `nebo serve` launches uvicorn with
+  `uds=~/.nebo/daemons/<key>.sock`; `--port`/`--host` select **direct mode**
+  (TCP, UI at the root — the Dockerfile/Spaces shape, also the no-`fcntl`
+  fallback). Both register when started through the CLI (`NEBO_REGISTER=1` +
+  `NEBO_SOCKET` | `NEBO_DAEMON_PORT`/`NEBO_DAEMON_HOST`); the Dockerfile's bare
+  `uvicorn --factory` launch sets none of these and registers nothing.
+- **Lock before bind — load-bearing.** The daemon claims the workspace as the
+  first act of its lifespan. uvicorn binds only after lifespan startup, and
+  binding a Unix socket *unlinks whatever is at that path* — so a second
+  daemon must lose in the lifespan or it would delete the live daemon's
+  socket on its way to failing (`test_second_registration_leaves_live_socket`).
+- **Discovery** (`nebo/client.py:_resolve_url`): explicit `url`/`port`/
+  `workspace` → `NEBO_CLI_URL`/`NEBO_CLI_PORT` → the workspace from
+  `NEBO_WORKSPACE` or `find_workspace()` (nearest `.nebo/` dir upward;
+  `~/.nebo` is nebo's own state and is never a workspace;
+  `NEBO_NO_DISCOVERY=1` disables the walk) → `http://localhost:7861`. A
+  resolved workspace with no live daemon raises `NoDaemonError` — it accepts
+  the default port **only if** that daemon's `/health.workspace_key` matches.
+  Never reintroduce a silent fallback: 7861 may be another project's daemon.
+  `/health` carries `workspace`, `workspace_key`, `project` for exactly this.
+- **Addresses are URLs.** A socket daemon is `unix://<percent-encoded path>`
+  (`nebo/core/unixhttp.py`: `urlopen` is a drop-in that delegates every other
+  scheme to `urllib.request.urlopen`; `UnixHTTPConnection` is the keep-alive
+  `http.client` flavor the SDK transport uses). Parse the netloc by hand —
+  `urlsplit().hostname` lowercases the path. SDK spellings: `unix://…`, and
+  `daemon://` / `daemon:///path/.nebo`, resolved once at init
+  (`uri.py:resolve_daemon_uri`).
+- **The MCP bridge resolves per call** (`server_url=None` end to end), so it
+  survives daemon restarts; `nebo mcp` pins `NEBO_WORKSPACE` in the printed
+  config because MCP clients choose the bridge's cwd.
+- **Gateway** (`nebo/server/gateway.py`, `python -m nebo.server.gateway`): the
+  only TCP listener in socket mode, port 7861 (`NEBO_GATEWAY_PORT`), for
+  browsers. `/` lists projects, `/p/<project>/<rest>` → `/<rest>` on that
+  socket, `/_nebo/gateway` is its identity. Stdlib asyncio, **protocol-
+  agnostic, and it must not import fastapi/uvicorn/the daemon** — projects
+  install their own nebo, so it fronts daemons of any version
+  (`Entry.from_json` is lenient for the same reason). **One request per
+  connection**: every project shares the origin, so a browser may reuse a
+  connection for another project; the gateway forces `Connection: close`
+  upstream, forwards exactly `Content-Length` body bytes, and drops whatever
+  follows. A chunked request body gets 411 (an undelimited body is how a
+  second request would slip through). `Upgrade` requests are spliced. Client
+  EOF ends the exchange (nginx's default), so a vanished client can't pin a
+  long-poll. Don't add keep-alive or response parsing without re-deriving
+  that isolation. Project names are `<dir>-<key[:4]>` — always suffixed, so a
+  URL never depends on start order. `ensure_gateway()` (called by `nebo
+  serve`) spawns a detached `--exit-when-idle` gateway that leaves a minute
+  after the last daemon; its single-owner flock is `gateway.lock`, and
+  `gateway_port()` prefers a running gateway's real port.
+- **UI mount path** (`ui/src/lib/base.ts`): `BASE_PATH` is read off the page
+  URL (`/p/<project>` or `''`) — nothing is baked in, and Vite builds with
+  `base: './'`, so one bundle serves at `/` and under the gateway. REST, media
+  URLs, the WebSocket and copied embed links must all go through it. Behind
+  the gateway all projects share localStorage, so the API token is keyed by
+  mount path; layout keys are deliberately shared.
+- **`--idle-timeout`** (`idle_expired` in `daemon.py`): no HTTP request
+  (`/health` excluded, so `nebo projects` and healthchecks don't keep a daemon
+  alive), no ingest from any source, and no open WebSocket for N seconds →
+  the daemon SIGTERMs itself. Off by default.
+- **CLI**: `nebo serve` on an already-served workspace reports it and exits 0;
+  `nebo stop [--workspace|--all]` kills only a pid from a registry entry whose
+  lock is held; `nebo projects`; `nebo gateway [stop]`. Known gap: `nb.show()`
+  in notebooks still builds `http://localhost:7861/?run=…`.
 
 ### Daemon SQLite cache & RAM eviction
 
@@ -668,15 +752,15 @@ Smoothed values are rendered, not persisted: raw entries in the store remain unt
 
 ### Package layout
 
-- `nebo/core/` — decorators, DAG builder, session state, `DaemonClient`, config, tracker, `.nebo` file format, `groups.py` (`validate_group_path` — shared SDK/daemon group-path validation), `refs.py` (`parse_ref`/`format_ref` for canonical `nebo://` references; TS twin at `ui/src/lib/refs.ts` — keep in lockstep).
+- `nebo/core/` — decorators, DAG builder, session state, `DaemonClient`, config, tracker, `.nebo` file format, `groups.py` (`validate_group_path` — shared SDK/daemon group-path validation), `refs.py` (`parse_ref`/`format_ref` for canonical `nebo://` references; TS twin at `ui/src/lib/refs.ts` — keep in lockstep), `registry.py` (flock-held per-workspace daemon registry + the gateway's lock) and `unixhttp.py` (`unix://` URLs, HTTP over Unix sockets) — both stdlib-only.
 - `nebo/logging/` — user-facing `log`/`log_line`/`log_bar`/`log_pie`/`log_scatter`/`log_histogram`/`log_image`/`log_audio`/`log_body_model`/`log_body_transform`/`md`, plus the serializer/queue that batches events to the daemon, `bodies.py` (`BodyModelRef` + pose normalization for the action modality), and `png.py` (pure-stdlib numpy+zlib PNG encoder — see the Pillow convention below).
 - `nebo/labels.py` — public dataclasses (`Points`, `Boxes`, `Circles`, `Polygons`, `Bitmasks`) for `nb.log_image` overlays. Re-exported as `nb.labels`.
-- `nebo/server/` — `daemon.py` (FastAPI app, created via `create_daemon_app` factory), `workspace.py` (`--logdir` backends: writable `LocalWorkspace` / read-only `HFWorkspace`, `normalize_workspace`, `parse_hf_uri`, `read_frame_bytes` — the sole owner of what a logdir string means), `cache.py` (`RunCache` write-behind SQLite cache, `MediaLRU`, `media_id_for`, cache-path/sweep helpers), `watcher.py` (workspace watcher with persisted offsets + shallow header-only registration), `tree.py` (`TreeStore` — run-tree groups/placements/docs over `meta/tree.json`), `runner.py` (vestigial subprocess manager), `protocol.py` (`MessageType` enum + `decode_batch`).
+- `nebo/server/` — `daemon.py` (FastAPI app, created via `create_daemon_app` factory), `workspace.py` (`--logdir` backends: writable `LocalWorkspace` / read-only `HFWorkspace`, `normalize_workspace`, `parse_hf_uri`, `read_frame_bytes` — the sole owner of what a logdir string means), `cache.py` (`RunCache` write-behind SQLite cache, `MediaLRU`, `media_id_for`, cache-path/sweep helpers), `watcher.py` (workspace watcher with persisted offsets + shallow header-only registration), `tree.py` (`TreeStore` — run-tree groups/placements/docs over `meta/tree.json`), `gateway.py` (the stdlib browser gateway fronting every socket daemon on port 7861 — never imports the web stack), `runner.py` (vestigial subprocess manager), `protocol.py` (`MessageType` enum + `decode_batch`).
 - `nebo/mcp/` — MCP tools (`tools.py`) and stdio/server entry points. Split into observation (graph, text, metrics, description, run summary/history — `nebo_get_text`; media reads via `nebo_list_images` + `nebo_get_image`, which returns a real MCP image content block that the stdio bridge passes through verbatim — the `_mcp_content` escape hatch in `stdio.py` — so images render inline in MCP clients; audio has no MCP read, only `nebo audio get`), alerts (`wait_for_alert`, `list_alerts`, `set_alert`, `delete_alert`), utility (`load_file`), and write (`log_metric/text/image/audio` — `nebo_log_text` entries are `{run_id?, loggable_id?, name?, message, step?}`). Run lifecycle is NOT exposed — pipelines start/stop via the user's shell.
-- `nebo/client.py` — single HTTP client shared by `nebo/mcp/tools.py` and `nebo/cli.py`. Owns all daemon-bound `urllib` traffic; resolves `--url`/`--port`/`--api-token` from kwargs → `NEBO_CLI_URL`/`NEBO_CLI_PORT`/`NEBO_API_TOKEN` → defaults.
+- `nebo/client.py` — single HTTP client shared by `nebo/mcp/tools.py` and `nebo/cli.py`. Owns all daemon-bound `urllib` traffic; resolves `--url`/`--port`/`--workspace`/`--api-token` from kwargs → env → the registry entry for the cwd's workspace → defaults (see "Projects").
 - `nebo/core/transport.py` — `Transport` Protocol shared by the two SDK transports. `FileTransport` (this module) writes append-only `.nebo` files in file mode; `NetworkTransport` (in `nebo/core/client.py`) POSTs events to a daemon in network mode.
 - `nebo/cli.py` — subcommands split into two groups:
-  - **Server/admin:** `serve`, `cache ls|clear`, `status`, `stop`, `mcp`, `mcp-stdio`, `skills`, `deploy`. PID file at `~/.nebo/server.pid`.
+  - **Server/admin:** `serve`, `cache ls|clear`, `status`, `stop`, `projects`, `gateway`, `mcp`, `mcp-stdio`, `skills`, `deploy`. No PID file — live daemons are in the registry (see "Projects").
   - **Agent-callable Q&A:** `runs list|show|wait`, `graph show`, `loggables show`, `describe`, `metrics list|get|log`, `alerts ls|get|set|rm`, `text ls|log`, `images|audio log|ls|get` (`ls` lists a run's media with content-addressed media_ids; `get <media_id>` downloads one object to a file and prints the path, so agents can Read/attach it — each `get` is kind-scoped and refuses the other kind's media), `actions ls|get` (read-only: scenes with instances/frames/step ranges, and GLB download by model_id), `load`. Each takes `--url`/`--port`/`--api-token`/`--json` via the shared `_common_conn_parser()` and routes through `nebo/client.py`. `metrics get` supports `--values-only` (emit just the entries array; requires `--name`) and `--runs R1,R2` (client-side cross-run fan-out). There is no `nebo logs` — text reads are `nebo text ls`.
 - `nebo/extras/cv/` — optional computer-vision helpers. `nebo/extras/robotics/` — optional MJCF/URDF → GLB compilation for the action modality (`compile.py` front door, `mjcf.py`, `urdf.py`, `gltf.py` scene assembly + the node-naming contract, `mj_pose` helper). `nebo/extensions/` — extension hook point.
 
@@ -694,7 +778,7 @@ Desktop specifics: the DAG defaults to a **horizontal** layout (`dagDirection: '
 
 Plain `pytest` + `pytest-asyncio`. Tests are self-contained and exercise the public surface (`test_decorators.py`, `test_client.py`, `test_daemon.py`, `test_mcp_tools.py`, `test_fileformat.py`, …). There is no separate lint/type-check step in CI — only the pytest matrix in `.github/workflows/ci.yml`.
 
-`tests/conftest.py` carries an autouse `monkeypatch.setenv` fixture that pins `NEBO_NO_STORE=1` for every test. This keeps the suite from creating real `.nebo` files in the working directory. Tests that specifically exercise the file writer import `FileTransport` directly.
+`tests/conftest.py` carries an autouse `monkeypatch.setenv` fixture that pins `NEBO_NO_STORE=1` for every test, plus `NEBO_NO_DISCOVERY=1` and a per-test `NEBO_DAEMONS_DIR` under a short `/tmp` path (a Unix socket path must fit `sun_path`; pytest's `tmp_path` doesn't) so no test resolves the repo's own `.nebo/` or touches `~/.nebo/daemons`. `tests/unixserver.py` is a throwaway HTTP server on a Unix socket. This keeps the suite from creating real `.nebo` files in the working directory. Tests that specifically exercise the file writer import `FileTransport` directly.
 
 ## Conventions to preserve
 

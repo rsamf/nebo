@@ -585,9 +585,17 @@ locally:
 .. code-block:: python
 
     import nebo as nb
-    nb.init(uri="localhost:7861")
+    nb.init(uri="daemon://")          # this project's daemon (see below)
+    # or
+    nb.init(uri="localhost:7861")     # a daemon started with --port 7861
     # or
     nb.init(uri="https://my-space.hf.space", api_token="nb_...")
+
+A local daemon normally listens on a Unix socket rather than a port, so
+``daemon://`` addresses it by workspace: the daemon serving the nearest
+``.nebo/`` at or above the current directory (``daemon:///path/to/.nebo``
+names one explicitly). The daemon must accept network runs — start it
+with ``nebo serve --remote`` or ``--remote-ephemeral``.
 
 
 Persistent .nebo Files
@@ -755,7 +763,8 @@ up MCP:
 
        $ nebo serve -d
 
-2. Get the MCP config:
+2. Get the MCP config (run this in the project directory — the config
+   pins that project's workspace, not a port):
 
    .. code-block:: console
 

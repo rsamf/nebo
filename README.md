@@ -140,7 +140,7 @@ By default, runs land in `./.nebo/` as a single append-only file. To watch it li
 nebo serve
 ```
 
-And navigate to http://localhost:7861.
+It prints the URL to open — `http://localhost:7861/p/<project>/`. Every project gets its own daemon (no ports to juggle), and http://localhost:7861 lists the ones that are running.
 
 
 ### Data Pipelines and DAGs
@@ -237,7 +237,7 @@ Modifiers, composable with any row:
 ```mermaid
 graph LR
     A[Your Python Pipeline] --> B[Nebo SDK<br>@fn, log_text, track, ...]
-    B --> C[Daemon Server<br>FastAPI, port 7861]
+    B --> C[Daemon Server<br>FastAPI, one per project]
     B --> D[Terminal Dashboard<br>Rich]
     C --> E[CLI<br>nebo]
     C --> F[MCP Tools<br>Claude]

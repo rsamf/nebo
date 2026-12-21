@@ -96,7 +96,9 @@ Or start the daemon for live observability with a web UI:
 
     nebo serve
 
-Then visit http://localhost:7861 to see the UI.
+``nebo serve`` prints the URL of the UI —
+``http://localhost:7861/p/<project>/``. Each project runs its own daemon,
+and http://localhost:7861 lists the ones that are running.
 
 
 Install from Source
