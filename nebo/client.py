@@ -9,14 +9,16 @@ Connection settings resolve in this order:
      `NEBO_API_TOKEN`).
   3. The daemon registered for the workspace that owns the cwd (nearest
      `.nebo/` upward — see `nebo.server.workspace.find_workspace`).
-  4. Defaults (`http://localhost:7861`, no token).
+
+There is no default address after that: with nothing named and no project
+found, a call fails with `NoDaemonError` without making a request.
 
 A workspace's daemon is found through the registry (`nebo.core.registry`)
 and reached at whatever address it registered — usually a Unix socket,
 spelled `unix://…` and opened by `nebo.core.unixhttp`. When a workspace
-resolves but nothing serves it, the call fails with `NoDaemonError` rather
-than falling through to the default port, where some *other* project's
-daemon may be listening.
+resolves but nothing serves it, the call fails with `NoDaemonError` too —
+never by reaching for a port where some *other* project's daemon, or the
+gateway, may be listening.
 """
 from __future__ import annotations
 
@@ -35,46 +37,45 @@ from nebo.core import registry
 from nebo.core.client import NotADaemonError, gateway_refusal
 from nebo.core.unixhttp import is_unix_url, urlopen as _urlopen
 
-DEFAULT_PORT = 7861
-_DEFAULT_URL = f"http://localhost:{DEFAULT_PORT}"
-
-
-class NoDaemonError(RuntimeError):
-    """The call is about a workspace that no live daemon is serving."""
-
-    def __init__(self, workspace: str) -> None:
-        self.workspace = workspace
-        super().__init__(
-            f"no nebo daemon is serving {workspace} — run `nebo serve` in "
-            "that project (or pass --url/--port to name a daemon explicitly)"
-        )
-
-
-def _workspace_url(workspace: str) -> str:
-    from nebo.server.workspace import served_workspace, workspace_key
-
-    workspace, entry = served_workspace(workspace)
-    if entry is not None:
-        return entry.address
-    # A daemon started outside the registry (the Docker image's bare uvicorn
-    # launch) is still reachable on the default port — but only once its own
-    # /health confirms it serves this workspace.
-    if registry.health_key(_DEFAULT_URL) == workspace_key(workspace):
-        return _DEFAULT_URL
-    raise NoDaemonError(workspace)
-
-
 _NO_PROJECT_ADVICE = (
     "\n  Run this from inside a project (a directory with .nebo/), pass "
     "--workspace PATH,\n  or run `nebo projects` to see what is running."
 )
 
 
+class NoDaemonError(RuntimeError):
+    """There is no daemon to talk to: the workspace this call is about has
+    none running, or (``workspace=None``) no workspace was named or found."""
+
+    def __init__(self, workspace: Optional[str]) -> None:
+        self.workspace = workspace
+        if workspace:
+            message = (
+                f"no nebo daemon is serving {workspace} — run `nebo serve` in "
+                "that project (or pass --url/--port to name a daemon explicitly)"
+            )
+        else:
+            message = (
+                "no nebo project here — no .nebo/ in this directory or above it."
+                + _NO_PROJECT_ADVICE
+            )
+        super().__init__(message)
+
+
+def _workspace_url(workspace: str) -> str:
+    from nebo.server.workspace import served_workspace
+
+    workspace, entry = served_workspace(workspace)
+    if entry is None:
+        raise NoDaemonError(workspace)
+    return entry.address
+
+
 def _open(req: urllib.request.Request, timeout: float):
     """`urlopen` for a daemon request, with one translation: a reply from the
-    gateway itself becomes `NotADaemonError`. Outside any project the default
-    address is port 7861 — the gateway — whose 404 would otherwise surface as
-    "daemon returned HTTP 404" plus raw JSON."""
+    gateway itself becomes `NotADaemonError`. A --url/--port (or their env
+    vars) aimed at port 7861 reaches the gateway, whose 404 would otherwise
+    surface as "daemon returned HTTP 404" plus raw JSON."""
     try:
         return _urlopen(req, timeout=timeout)
     except urllib.error.HTTPError as e:
@@ -108,11 +109,13 @@ def _resolve_url(
     env_port = os.environ.get("NEBO_CLI_PORT")
     if env_port:
         return f"http://localhost:{int(env_port)}"
-    # Then the workspace named by NEBO_WORKSPACE or owning the cwd.
+    # Then the workspace named by NEBO_WORKSPACE or owning the cwd — and
+    # nothing after it. There is no default address to fall back to: port
+    # 7861 is the gateway, or else some arbitrary project's daemon.
     resolved = resolve_workspace()
-    if resolved is not None:
-        return _workspace_url(resolved)
-    return _DEFAULT_URL
+    if resolved is None:
+        raise NoDaemonError(None)
+    return _workspace_url(resolved)
 
 
 def _resolve_token(api_token: Optional[str] = None) -> Optional[str]:

@@ -32,10 +32,16 @@ reaches that project's daemon — no port to remember.
 
 Values resolve in this order: explicit flags (``--url``, ``--port``,
 ``--workspace``) → environment (``NEBO_CLI_URL``, ``NEBO_CLI_PORT``,
-``NEBO_WORKSPACE``) → the workspace owning the current directory →
-``http://localhost:7861``. If a workspace is found but no daemon is
-serving it, the command fails with an error naming the workspace — it
-never falls back to whatever happens to be listening on port 7861.
+``NEBO_WORKSPACE``) → the workspace owning the current directory. There
+is no default address after that. If a workspace is found but no daemon
+is serving it, the command fails with an error naming the workspace; run
+outside any project with nothing named, it fails with "no nebo project
+here". Either way it makes no request — it never reaches for whatever
+happens to be listening on port 7861.
+
+A daemon that was not started with ``nebo serve`` (the Docker image runs
+one directly on port 7861) is not in the registry; name it with
+``--port`` or ``NEBO_CLI_PORT``, as the image itself does.
 
 .. option:: --url <url>
 

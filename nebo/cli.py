@@ -490,13 +490,9 @@ def cmd_status(args: argparse.Namespace) -> None:
     conn = _conn_kwargs(args)
     try:
         runs = client.get_run_history(**conn)
-    except client.NoDaemonError as e:
-        print("Nebo daemon is not running for this workspace.")
-        print(f"  {e}")
-        return
-    except client.NotADaemonError as e:
-        # Not inside a project, and the default port is the gateway: say
-        # that, rather than "not running" while daemons are in fact up.
+    except (client.NoDaemonError, client.NotADaemonError) as e:
+        # These already say what is wrong and what to do — "not running"
+        # would be misleading while other projects' daemons are up.
         print(str(e))
         return
     except Exception:

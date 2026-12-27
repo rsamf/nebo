@@ -227,14 +227,17 @@ key, three consumers (cache db, registry, discovery). Don't invent a second.
   `workspace` → `NEBO_CLI_URL`/`NEBO_CLI_PORT` → the workspace from
   `NEBO_WORKSPACE` or `find_workspace()` (nearest `.nebo/` dir upward;
   `~/.nebo` is nebo's own state and is never a workspace;
-  `NEBO_NO_DISCOVERY=1` disables the walk) → `http://localhost:7861`. A
-  resolved workspace with no live daemon raises `NoDaemonError` — it accepts
-  the default port **only if** that daemon's `/health.workspace_key` matches
-  (`registry.health_key`, the one identity probe).
-  Never reintroduce a silent fallback: 7861 may be another project's daemon.
-  `/health` carries `workspace_key` and `project` for exactly this (and
-  `workspace`, the path/URI, only when no API token is configured — the
-  endpoint is ungated).
+  `NEBO_NO_DISCOVERY=1` disables the walk) — and **nothing after that**.
+  There is no default address: a resolved workspace with no live daemon, or
+  no workspace at all, raises `NoDaemonError` (`workspace=None` for the
+  latter) without making a request. Never reintroduce a fallback to 7861 —
+  it is the gateway, or else some arbitrary project's daemon. A daemon
+  outside the registry must be named: the Dockerfile sets `NEBO_CLI_PORT=7861`
+  so `nebo` inside the container reaches its bare-uvicorn daemon. `/health`
+  carries `workspace_key` and `project` so an address can be checked against
+  a workspace (`registry.health_key`, used for liveness where there is no
+  flock), and `workspace`, the path/URI, only when no API token is
+  configured — the endpoint is ungated.
 - **Addresses are URLs — on the CLI/MCP side.** A socket daemon is
   `unix://<percent-encoded path>` (`nebo/core/unixhttp.py`: `urlopen` is a
   drop-in that delegates every other scheme to `urllib.request.urlopen`).
@@ -288,8 +291,8 @@ key, three consumers (cache db, registry, discovery). Don't invent a second.
   `nb.NotADaemonError` (pointing at file mode, or a daemon with its own port)
   instead of "could not reach… / connected run"; `nebo/client.py:_open` — the
   single choke point for CLI/MCP requests — raises the same error instead of
-  "daemon returned HTTP 404" + raw JSON. Outside a project the default
-  address *is* the gateway, so this is the common case. The transport keeps
+  "daemon returned HTTP 404" + raw JSON (reached with an explicit
+  `--port 7861`/`--url`, or a stale `NEBO_CLI_*`). The transport keeps
   one `_policy_error` exception (local-only daemon, or the gateway) that
   `init()` raises as is.
 - **A user-typed workspace may be the project directory, and may start with
@@ -830,7 +833,7 @@ Smoothed values are rendered, not persisted: raw entries in the store remain unt
 - `nebo/labels.py` — public dataclasses (`Points`, `Boxes`, `Circles`, `Polygons`, `Bitmasks`) for `nb.log_image` overlays. Re-exported as `nb.labels`.
 - `nebo/server/` — `daemon.py` (FastAPI app, created via `create_daemon_app` factory), `workspace.py` (`--logdir` backends: writable `LocalWorkspace` / read-only `HFWorkspace`, `normalize_workspace`, `parse_hf_uri`, `read_frame_bytes` — the sole owner of what a logdir string means), `cache.py` (`RunCache` write-behind SQLite cache, `MediaLRU`, `media_id_for`, cache-path/sweep helpers), `watcher.py` (workspace watcher with persisted offsets + shallow header-only registration), `tree.py` (`TreeStore` — run-tree groups/placements/docs over `meta/tree.json`), `gateway.py` (the stdlib browser gateway fronting every socket daemon on port 7861 — never imports the web stack), `runner.py` (vestigial subprocess manager), `protocol.py` (`MessageType` enum + `decode_batch`).
 - `nebo/mcp/` — MCP tools (`tools.py`) and stdio/server entry points. Split into observation (graph, text, metrics, description, run summary/history — `nebo_get_text`; media reads via `nebo_list_images` + `nebo_get_image`, which returns a real MCP image content block that the stdio bridge passes through verbatim — the `_mcp_content` escape hatch in `stdio.py` — so images render inline in MCP clients; audio has no MCP read, only `nebo audio get`), alerts (`wait_for_alert`, `list_alerts`, `set_alert`, `delete_alert`), utility (`load_file`), and write (`log_metric/text/image/audio` — `nebo_log_text` entries are `{run_id?, loggable_id?, name?, message, step?}`). Run lifecycle is NOT exposed — pipelines start/stop via the user's shell.
-- `nebo/client.py` — single HTTP client shared by `nebo/mcp/tools.py` and `nebo/cli.py`. Owns all daemon-bound `urllib` traffic; resolves `--url`/`--port`/`--workspace`/`--api-token` from kwargs → env → the registry entry for the cwd's workspace → defaults (see "Projects").
+- `nebo/client.py` — single HTTP client shared by `nebo/mcp/tools.py` and `nebo/cli.py`. Owns all daemon-bound `urllib` traffic; resolves `--url`/`--port`/`--workspace`/`--api-token` from kwargs → env → the registry entry for the cwd's workspace, with no default address after that (see "Projects").
 - `nebo/core/transport.py` — `Transport` Protocol shared by the two SDK transports. `FileTransport` (this module) writes append-only `.nebo` files in file mode; `NetworkTransport` (in `nebo/core/client.py`) POSTs events to a daemon in network mode.
 - `nebo/cli.py` — subcommands split into two groups:
   - **Server/admin:** `serve`, `cache ls|clear`, `status`, `stop`, `projects`, `gateway`, `mcp`, `mcp-stdio`, `skills`, `deploy`. No PID file — live daemons are in the registry (see "Projects").

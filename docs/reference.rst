@@ -905,9 +905,6 @@ Daemon-side (read by ``nebo serve``):
     When set, the daemon's directory watcher is disabled (needs a remote
     flag). Set automatically by ``nebo serve --no-local``.
 
-``NEBO_DAEMON_PORT``
-    Used internally by the daemon process itself.
-
 Daemon-side (read by ``nebo serve`` / the deployed Space):
 
 ``NEBO_API_TOKEN``

@@ -18,11 +18,19 @@ def test_resolve_url_reads_env(monkeypatch):
     assert _resolve_url() == "http://daemon.local"
 
 
-def test_resolve_url_defaults(monkeypatch):
-    # No args, no env (NEBO_CLI_URL/NEBO_CLI_PORT unset via monkeypatch).
+def test_resolve_url_has_no_default_address(monkeypatch):
+    """Nothing named and no project found: there is no daemon to guess at.
+    Port 7861 is the gateway, or else some arbitrary project's daemon."""
+    from nebo.client import NoDaemonError
+
     monkeypatch.delenv("NEBO_CLI_URL", raising=False)
     monkeypatch.delenv("NEBO_CLI_PORT", raising=False)
-    assert _resolve_url() == "http://localhost:7861"
+    with pytest.raises(NoDaemonError) as exc:
+        _resolve_url()
+    assert exc.value.workspace is None
+    message = str(exc.value)
+    assert "no nebo project here" in message
+    assert "--workspace" in message and "nebo projects" in message
 
 
 def test_get_sends_auth_header_when_token_set(monkeypatch):
@@ -280,19 +288,12 @@ def project(tmp_path, monkeypatch) -> str:
     return normalize_workspace(ws)
 
 
-def _fake_7861(monkeypatch, *, health=None, error=None) -> list[str]:
-    """Stand in for whatever is (or isn't) on the legacy default port."""
-    probed: list[str] = []
-
-    def fake_urlopen(req, timeout=None):
-        url = req if isinstance(req, str) else req.full_url
-        probed.append(url)
-        if error is not None:
-            raise error
-        return io.BytesIO(json.dumps(health).encode("utf-8"))
-
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
-    return probed
+def _fake_health(monkeypatch, health: dict) -> None:
+    """Every request is answered with this /health body."""
+    monkeypatch.setattr(
+        urllib.request, "urlopen",
+        lambda req, timeout=None: io.BytesIO(json.dumps(health).encode("utf-8")),
+    )
 
 
 def test_resolves_registry_socket_for_workspace(project):
@@ -358,40 +359,37 @@ def test_env_url_beats_env_workspace(project, monkeypatch):
     assert _resolve_url() == "http://env.test"
 
 
-def test_no_fallback_when_health_key_mismatches(project, monkeypatch):
-    """A workspace with no daemon must not reach another project's daemon
-    that happens to hold the default port."""
-    probed = _fake_7861(monkeypatch, health={"status": "ok", "workspace_key": "f" * 16})
+def _no_network(monkeypatch) -> list:
+    """Record (and refuse) every request, so a test can assert none was made
+    — a swallowed exception alone would not show a probe happened."""
+    requests: list = []
+
+    def refuse(req, timeout=None):
+        requests.append(req if isinstance(req, str) else req.full_url)
+        raise urllib.error.URLError("refused")
+
+    monkeypatch.setattr(urllib.request, "urlopen", refuse)
+    return requests
+
+
+def test_workspace_without_a_daemon_raises_and_probes_nothing(project, monkeypatch):
+    """A workspace with no daemon must not reach whatever holds the old
+    default port — another project's daemon, or the gateway."""
+    requests = _no_network(monkeypatch)
     with pytest.raises(NoDaemonError) as exc:
         _resolve_url(workspace=project)
-    assert probed == ["http://localhost:7861/health"]
-    assert project in str(exc.value) and "nebo serve" in str(exc.value)
+    assert requests == []
     assert exc.value.workspace == project
+    assert project in str(exc.value) and "nebo serve" in str(exc.value)
 
 
-def test_no_fallback_when_health_has_no_identity(project, monkeypatch):
-    _fake_7861(monkeypatch, health={"status": "ok"})  # an older daemon
-    with pytest.raises(NoDaemonError):
-        _resolve_url(workspace=project)
-
-
-def test_no_fallback_when_nothing_listens(project, monkeypatch):
-    _fake_7861(monkeypatch, error=urllib.error.URLError("refused"))
-    with pytest.raises(NoDaemonError):
-        _resolve_url(workspace=project)
-
-
-def test_fallback_accepted_when_health_key_matches(project, monkeypatch):
-    _fake_7861(monkeypatch, health={"workspace_key": workspace_key(project)})
-    assert _resolve_url(workspace=project) == "http://localhost:7861"
-
-
-def test_default_when_no_workspace(monkeypatch):
+def test_no_project_and_nothing_named_probes_nothing(monkeypatch):
     monkeypatch.delenv("NEBO_CLI_URL", raising=False)
     monkeypatch.delenv("NEBO_CLI_PORT", raising=False)
-    probed = _fake_7861(monkeypatch, error=AssertionError("must not probe"))
-    assert _resolve_url() == "http://localhost:7861"
-    assert probed == []
+    requests = _no_network(monkeypatch)
+    with pytest.raises(NoDaemonError):
+        nebo_client.get_run_history()
+    assert requests == []
 
 
 def test_get_over_registered_socket(project):
@@ -443,7 +441,7 @@ def test_daemon_info_for_socket_daemon(project, monkeypatch):
 
 
 def test_daemon_info_for_direct_daemon(monkeypatch):
-    _fake_7861(monkeypatch, health={"status": "ok", "project": "p-1", "mode": "local"})
+    _fake_health(monkeypatch, {"status": "ok", "project": "p-1", "mode": "local"})
     info = nebo_client.daemon_info(port=9001)
     assert info["address"] == "http://localhost:9001"
     assert info["ui_url"] == "http://localhost:9001/"
@@ -456,11 +454,9 @@ def test_gateway_reply_raises_not_a_daemon_error(monkeypatch):
     from nebo.client import NotADaemonError
     from tests.conftest import gateway_refusal
 
-    monkeypatch.delenv("NEBO_CLI_URL", raising=False)
-    monkeypatch.delenv("NEBO_CLI_PORT", raising=False)
     monkeypatch.setattr(urllib.request, "urlopen", gateway_refusal())
     with pytest.raises(NotADaemonError) as exc:
-        nebo_client.get_run_history()
+        nebo_client.get_run_history(port=7861)  # e.g. an old habit, or a stale env var
     message = str(exc.value)
     assert "http://localhost:7861 is the nebo gateway, not a daemon" in message
     assert "--workspace" in message and "nebo projects" in message
@@ -505,7 +501,7 @@ def test_workspace_given_as_project_dir_finds_its_daemon(project):
 
 
 def test_no_daemon_error_names_the_real_workspace(project, monkeypatch):
-    _fake_7861(monkeypatch, error=urllib.error.URLError("refused"))
+    _no_network(monkeypatch)
     with pytest.raises(NoDaemonError) as exc:
         _resolve_url(workspace=str(Path(project).parent))
     assert exc.value.workspace == project

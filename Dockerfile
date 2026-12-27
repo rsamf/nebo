@@ -41,7 +41,10 @@ RUN groupadd --gid 1000 nebo \
 USER nebo
 WORKDIR /data
 
-ENV NEBO_DAEMON_PORT=7861 \
+# NEBO_CLI_PORT: `nebo` commands run inside the container (docker exec)
+# reach this daemon. The image starts it with a bare uvicorn launch, which
+# does not register it, and there is no default address to fall back to.
+ENV NEBO_CLI_PORT=7861 \
     PYTHONUNBUFFERED=1
 
 EXPOSE 7861

@@ -1388,25 +1388,51 @@ def test_gateway_reply_is_a_clean_cli_error(monkeypatch):
 
     from tests.conftest import gateway_refusal
 
-    monkeypatch.delenv("NEBO_CLI_URL", raising=False)
-    monkeypatch.delenv("NEBO_CLI_PORT", raising=False)
     monkeypatch.setattr(urllib.request, "urlopen", gateway_refusal())
-    code, err = _run_cli_with_stderr(["graph", "show"])
+    code, err = _run_cli_with_stderr(["graph", "show", "--port", "7861"])
     assert code == 1
     assert "is the nebo gateway, not a daemon" in err and "nebo projects" in err
     assert "HTTP 404" not in err and "Traceback" not in err
 
 
-def test_status_outside_a_project_explains_the_gateway(monkeypatch):
+def test_status_aimed_at_the_gateway_says_so(monkeypatch):
     import urllib.request
 
     from tests.conftest import gateway_refusal
 
+    monkeypatch.setattr(urllib.request, "urlopen", gateway_refusal())
+    out = _run_cli(["status", "--port", "7861"])
+    assert "is the nebo gateway, not a daemon" in out and "nebo projects" in out
+    assert "Nebo daemon is not running." not in out
+
+
+def _outside_any_project(monkeypatch, tmp_path) -> None:
+    import urllib.request
+
+    def forbidden(req, timeout=None):
+        raise AssertionError("no request may be made without a target")
+
     monkeypatch.delenv("NEBO_CLI_URL", raising=False)
     monkeypatch.delenv("NEBO_CLI_PORT", raising=False)
-    monkeypatch.setattr(urllib.request, "urlopen", gateway_refusal())
+    monkeypatch.setattr(urllib.request, "urlopen", forbidden)
+    monkeypatch.chdir(tmp_path)
+
+
+def test_command_outside_a_project_names_the_problem(tmp_path, monkeypatch):
+    """No project here and nothing named: say that, and guess at nothing —
+    there is no default daemon address any more."""
+    _outside_any_project(monkeypatch, tmp_path)
+    code, err = _run_cli_with_stderr(["graph", "show"])
+    assert code == 1
+    assert "no nebo project here" in err
+    assert "--workspace" in err and "nebo projects" in err
+    assert "Traceback" not in err
+
+
+def test_status_outside_a_project_names_the_problem(tmp_path, monkeypatch):
+    _outside_any_project(monkeypatch, tmp_path)
     out = _run_cli(["status"])
-    assert "is the nebo gateway, not a daemon" in out and "nebo projects" in out
+    assert "no nebo project here" in out and "nebo projects" in out
     assert "Nebo daemon is not running." not in out
 
 
