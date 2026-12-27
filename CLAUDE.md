@@ -190,37 +190,47 @@ key, three consumers (cache db, registry, discovery). Don't invent a second.
   momentary shared lock, so `Registration.acquire` retries for 0.5 s before
   concluding a real daemon holds it; `list_live()` sweeps dead daemons' files
   *while holding that shared lock*, so it can't delete a starting daemon's
-  entry. There is no `~/.nebo/server.pid`. Without `fcntl` (Windows, direct
+  entry, and it scans `.json`/`.sock` only (an inert `.lock` is left behind
+  by every workspace ever served). The gateway's own claim (`gateway.lock` +
+  `gateway.json`) is the same `_Claim` mechanism — don't grow a second lock
+  protocol. There is no `~/.nebo/server.pid`. Without `fcntl` (Windows, direct
   mode only) liveness is "the entry's port answers `/health` with this
   workspace key" — never a pid check (`os.kill(pid, 0)` is `CTRL_C_EVENT`
   there, and pids recycle), and `nebo stop` refuses to signal.
-- **Socket mode is the default.** Plain `nebo serve` launches uvicorn with
-  `uds=~/.nebo/daemons/<key>.sock`; `--port`/`--host` select **direct mode**
-  (TCP, UI at the root — the Dockerfile/Spaces shape, also the no-`fcntl`
-  fallback). Both register when started through the CLI (`NEBO_REGISTER=1` +
-  `NEBO_SOCKET` | `NEBO_DAEMON_PORT`/`NEBO_DAEMON_HOST`); the Dockerfile's bare
-  `uvicorn --factory` launch sets none of these and registers nothing.
-- **Lock before bind — load-bearing.** The daemon claims the workspace as the
-  first act of its lifespan. uvicorn binds only after lifespan startup, and
-  binding a Unix socket *unlinks whatever is at that path* — so a second
-  daemon must lose in the lifespan or it would delete the live daemon's
-  socket on its way to failing (`test_second_registration_leaves_live_socket`).
+- **Socket mode is the default.** Plain `nebo serve` binds
+  `~/.nebo/daemons/<key>.sock`; `--port`/`--host` select **direct mode** (TCP,
+  UI at the root — the Dockerfile/Spaces shape, also the no-`fcntl`
+  fallback). `cmd_serve` describes the bind once (`{"uds": …}` or
+  `{"host": …, "port": …}`) and hands it to the launcher — as argv in the
+  background, as kwargs in the foreground.
+- **The launcher owns the claim** (`nebo/server/launch.py:run_daemon`). Every
+  `nebo serve` daemon starts through it, and it registers the workspace
+  (from `NEBO_LOGDIR` + its own bind arguments) **before building the app** —
+  no env-var handoff, no dependence on uvicorn's lifespan ordering. That
+  order is load-bearing: binding a Unix socket *unlinks whatever is at that
+  path*, so a second daemon must lose before it gets anywhere near binding
+  (`test_second_registration_leaves_live_socket`). The Dockerfile's bare
+  `uvicorn --factory` launch doesn't go through the launcher and registers
+  nothing; the app itself knows nothing about the registry.
 - **Never start the daemon through `uvicorn.run` or `python -m uvicorn`.**
   Both end with `finally: os.remove(config.uds)`, on *every* exit path — so a
   daemon that lost the start race (two `nebo serve` passing the CLI pre-check
   together) deleted the winner's socket, leaving it alive, locked and
-  unreachable. `nebo/server/launch.py` drives `uvicorn.Server` directly (no
-  such cleanup); the socket is removed only by `Registration.release()`.
-  `tests/test_daemon_process.py` spawns real daemons to hold this — a
-  TestClient or a stubbed launcher cannot see what the process does to the
-  socket file.
+  unreachable. The launcher drives `uvicorn.Server` directly (no such
+  cleanup); the socket is removed only by `Registration.release()`. It also
+  installs a no-op SIGTERM handler: uvicorn re-raises the signal after its
+  graceful shutdown, and the default handler would kill the process before
+  the claim is released. `tests/test_daemon_process.py` spawns real daemons
+  to hold all this — a TestClient or a stubbed launcher cannot see what the
+  process does to the socket file.
 - **Discovery** (`nebo/client.py:_resolve_url`): explicit `url`/`port`/
   `workspace` → `NEBO_CLI_URL`/`NEBO_CLI_PORT` → the workspace from
   `NEBO_WORKSPACE` or `find_workspace()` (nearest `.nebo/` dir upward;
   `~/.nebo` is nebo's own state and is never a workspace;
   `NEBO_NO_DISCOVERY=1` disables the walk) → `http://localhost:7861`. A
   resolved workspace with no live daemon raises `NoDaemonError` — it accepts
-  the default port **only if** that daemon's `/health.workspace_key` matches.
+  the default port **only if** that daemon's `/health.workspace_key` matches
+  (`registry.health_key`, the one identity probe).
   Never reintroduce a silent fallback: 7861 may be another project's daemon.
   `/health` carries `workspace_key` and `project` for exactly this (and
   `workspace`, the path/URI, only when no API token is configured — the
@@ -243,7 +253,7 @@ key, three consumers (cache db, registry, discovery). Don't invent a second.
 - **Gateway** (`nebo/server/gateway.py`, `python -m nebo.server.gateway`): the
   only TCP listener in socket mode, port 7861 (`NEBO_GATEWAY_PORT`), for
   browsers. `/` lists projects, `/p/<project>/<rest>` → `/<rest>` on that
-  socket, `/_nebo/gateway` is its identity. Stdlib asyncio, **protocol-
+  socket (`registry.PROJECT_PREFIX`). Stdlib asyncio, **protocol-
   agnostic, and it must not import fastapi/uvicorn/the daemon** — projects
   install their own nebo, so it fronts daemons of any version
   (`Entry.from_json` is lenient for the same reason). **One request per
@@ -269,20 +279,22 @@ key, three consumers (cache db, registry, discovery). Don't invent a second.
   URLs, the WebSocket and copied embed links must all go through it. Behind
   the gateway all projects share localStorage, so the API token is keyed by
   mount path; layout keys are deliberately shared.
-- **The gateway is not a daemon, and says so.** Every JSON reply the gateway
-  itself produces carries `"nebo_gateway": true`. `gateway_reply()`
-  (`nebo/core/client.py`) is the one detector: `NetworkTransport.connect()`
-  treats it as fatal and `nb.init()` raises `nb.NotADaemonError` (pointing at
-  file mode, or a daemon with its own port) instead of "could not reach… /
-  connected run"; `nebo/client.py:
-  _open` — the single choke point for CLI/MCP requests — raises the same
-  error instead of "daemon returned HTTP 404" + raw JSON. Outside a project
-  the default address *is* the gateway, so this is the common case. Keep the
-  marker on any new gateway reply. `_open` re-wraps other `HTTPError`s
-  because reading the body to look for the marker consumes it.
+- **The gateway is not a daemon, and says so.** Every response the gateway
+  generates itself — never one it relays — carries the `X-Nebo-Gateway`
+  header (`registry.GATEWAY_HEADER`), set in the one place it writes replies
+  (`gateway._Client.reply`). `gateway_refusal()` (`nebo/core/client.py`) is
+  the one detector, and reads the body only on a hit:
+  `NetworkTransport.connect()` treats it as fatal and `nb.init()` raises
+  `nb.NotADaemonError` (pointing at file mode, or a daemon with its own port)
+  instead of "could not reach… / connected run"; `nebo/client.py:_open` — the
+  single choke point for CLI/MCP requests — raises the same error instead of
+  "daemon returned HTTP 404" + raw JSON. Outside a project the default
+  address *is* the gateway, so this is the common case. The transport keeps
+  one `_policy_error` exception (local-only daemon, or the gateway) that
+  `init()` raises as is.
 - **A user-typed workspace may be the project directory, and may start with
   `~`** — the same for `--workspace` and `NEBO_WORKSPACE`, because both go
-  through `workspace.py`: `expand_workspace` (tilde;
+  through `workspace.py`: `resolve_workspace` → `expand_workspace` (tilde;
   these values often never see a shell, e.g. an MCP config's env block) and
   `served_workspace` (if nothing serves the path as given and it isn't a
   `.nebo`, `<path>/.nebo` is tried and is the workspace named in errors; an
@@ -290,14 +302,17 @@ key, three consumers (cache db, registry, discovery). Don't invent a second.
   `~` — it stays a pure identity function.
 - **`nebo serve -d` logs to `<daemons dir>/<key>.log`** (truncated per
   start); a failed start prints the daemon's own error line and the log path.
-- **`nebo --help` is grouped** by `_COMMAND_GROUPS` in `cli.py`; a registered
-  command must be in a group or in `_HIDDEN_COMMANDS` (tests enforce it).
+- **`nebo --help` is grouped** by `_COMMAND_GROUPS` in `cli.py`; top-level
+  commands register through `add_command`, which records their one-line
+  help, and a registered command must be in a group or in `_HIDDEN_COMMANDS`
+  (tests enforce it).
 - **`--idle-timeout`** (`idle_expired` in `daemon.py`): nothing in flight
-  (`state.inflight` requests + open WebSockets — a `nebo runs wait` long-poll
-  must hold the daemon up, since a daemon that SIGTERMs itself under one stops
-  accepting while still holding its lock) and no request (`/health` excluded,
-  so `nebo projects` and healthchecks don't count) or ingest for N seconds →
-  the daemon SIGTERMs itself. Off by default.
+  (`state.inflight`, counted by `ActivityMiddleware` for requests and
+  WebSockets alike — a `nebo runs wait` long-poll must hold the daemon up,
+  since a daemon that SIGTERMs itself under one stops accepting while still
+  holding its claim) and no request (`/health` excluded, so `nebo projects`
+  and healthchecks don't count) or ingest finished within N seconds → the
+  daemon SIGTERMs itself. Off by default.
 - **CLI**: `nebo serve` on an already-served workspace reports it and exits 0;
   `nebo stop [--workspace|--all]` kills only a pid from a registry entry whose
   lock is held; `nebo projects`; `nebo gateway [stop]`.

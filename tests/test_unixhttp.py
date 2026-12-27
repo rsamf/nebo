@@ -9,24 +9,12 @@ import urllib.request
 import pytest
 
 from nebo.core import unixhttp
-from nebo.core.unixhttp import UnixHTTPConnection, parse_unix_url, unix_url
+from nebo.core.unixhttp import unix_url
 from tests.unixserver import unix_http_server
 
 
-def test_url_roundtrip_preserves_case():
-    url = unix_url("/tmp/MixedCase Dir/a.sock")
-    assert url == "unix://%2Ftmp%2FMixedCase%20Dir%2Fa.sock"
-    assert parse_unix_url(url) == ("/tmp/MixedCase Dir/a.sock", "")
-
-
-def test_parse_keeps_a_path_prefix():
-    url = unix_url("/tmp/a.sock") + "/p/x/"
-    assert parse_unix_url(url) == ("/tmp/a.sock", "/p/x")
-
-
-def test_parse_rejects_other_schemes():
-    with pytest.raises(ValueError):
-        parse_unix_url("http://localhost:7861")
+def test_unix_url_encodes_the_path_and_keeps_its_case():
+    assert unix_url("/tmp/MixedCase Dir/a.sock") == "unix://%2Ftmp%2FMixedCase%20Dir%2Fa.sock"
 
 
 def test_is_unix_url():
@@ -87,16 +75,3 @@ def test_non_unix_scheme_delegates(monkeypatch):
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     assert unixhttp.urlopen("http://example.test/health", timeout=3) == "sentinel"
     assert calls == [("http://example.test/health", 3)]
-
-
-def test_connection_class_speaks_http_directly():
-    """Usable without urllib, by a caller that manages keep-alive itself."""
-    with unix_http_server() as (sock, seen):
-        conn = UnixHTTPConnection(sock, timeout=5)
-        for i in range(2):
-            conn.request("POST", f"/events?i={i}", body=b"xy")
-            resp = conn.getresponse()
-            assert resp.status == 200
-            resp.read()
-        conn.close()
-    assert [r["path"] for r in seen.requests] == ["/events?i=0", "/events?i=1"]

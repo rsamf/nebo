@@ -2,8 +2,6 @@ import { authHeaders, getAuthToken, setUnauthorized } from './auth'
 import { BASE_PATH } from './base'
 import { parseRef, type NeboRef } from './refs'
 
-// '' at the site root, '/p/<project>' behind the gateway — see lib/base.ts.
-const BASE = BASE_PATH
 
 function noteAuthStatus(status: number): void {
   // 401 means the daemon enforces auth and our token (if any) didn't
@@ -18,7 +16,7 @@ function noteAuthStatus(status: number): void {
 }
 
 async function get<T>(path: string): Promise<T> {
-  const res = await fetch(`${BASE}${path}`, {
+  const res = await fetch(`${BASE_PATH}${path}`, {
     headers: { ...authHeaders() },
   })
   noteAuthStatus(res.status)
@@ -27,7 +25,7 @@ async function get<T>(path: string): Promise<T> {
 }
 
 async function getText(path: string): Promise<string | null> {
-  const res = await fetch(`${BASE}${path}`, { headers: { ...authHeaders() } })
+  const res = await fetch(`${BASE_PATH}${path}`, { headers: { ...authHeaders() } })
   noteAuthStatus(res.status)
   if (res.status === 404) return null
   if (!res.ok) throw new Error(`GET ${path}: ${res.status}`)
@@ -288,7 +286,7 @@ export const api = {
   mediaUrl: (runId: string, mediaId: string) => {
     const token = getAuthToken()
     const qs = token ? `?token=${encodeURIComponent(token)}` : ''
-    return `${BASE}/runs/${runId}/media/${mediaId}${qs}`
+    return `${BASE_PATH}/runs/${runId}/media/${mediaId}${qs}`
   },
   getTree: () => get<TreeData>('/tree'),
   getGroupDoc: (path: string, name: string) =>

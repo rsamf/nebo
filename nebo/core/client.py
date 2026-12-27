@@ -26,7 +26,8 @@ from typing import Any, Optional
 
 import msgpack
 
-
+from nebo.core.registry import GATEWAY_HEADER
+from nebo.core.uri import USE_FILE_MODE_INSTEAD
 
 logger = logging.getLogger(__name__)
 
@@ -69,54 +70,37 @@ def _local_only_message(base_url: str) -> str:
 class NotADaemonError(RuntimeError):
     """The address is the nebo gateway, not a daemon.
 
-    Port 7861 used to be *the* daemon. It is now the gateway that routes
-    browsers to each project's daemon and serves no API of its own, so an
-    SDK or CLI call aimed at it can never work. Raised at `nb.init()` and by
-    CLI/MCP calls, with what to do instead.
+    The gateway on port 7861 routes browsers to each project's daemon and
+    serves no API of its own, so an SDK or CLI call aimed at it can never
+    work. Raised at `nb.init()` and by CLI/MCP calls, with what to do instead.
     """
 
 
-def gateway_reply(body: bytes) -> Optional[dict]:
-    """The gateway's own JSON reply, if that is what ``body`` is.
+def gateway_refusal(
+    error: urllib.error.HTTPError, address: str, advice: str
+) -> Optional[NotADaemonError]:
+    """`NotADaemonError` if ``error`` is the gateway's own reply, else ``None``.
 
-    Every reply the gateway generates carries ``"nebo_gateway": true``, which
-    is what separates "you reached the gateway" from a daemon's own 404.
+    The gateway marks every response it generates with `GATEWAY_HEADER`, so
+    this never has to read (and thereby consume) the body of a real daemon's
+    error. ``address`` is how the caller named the target; ``advice`` is what
+    that caller should do instead.
     """
-    try:
-        parsed = json.loads(body.decode("utf-8"))
-    except Exception:
+    if not (error.headers and error.headers.get(GATEWAY_HEADER)):
         return None
-    if isinstance(parsed, dict) and parsed.get("nebo_gateway") is True:
-        return parsed
-    return None
-
-
-def _running_projects(reply: dict) -> str:
-    names = [str(n) for n in (reply.get("projects") or [])]
-    return ", ".join(names) if names else "none"
-
-
-# A local project needs no network address at all: the SDK writes files and
-# the project's daemon watches them. Network mode is for a daemon reachable
-# by URL — elsewhere, or locally on a port of its own.
-_INSTEAD_OF_THE_GATEWAY = (
-    "Log to a file instead — the default: nb.init() writes .nebo files that "
-    "the project's daemon picks up live. To push events over the network, "
-    "start a daemon on its own port with `nebo serve --port N --remote` and "
-    'use nb.init(uri="localhost:N").'
-)
-
-
-def _gateway_message(base_url: str, reply: dict) -> str:
-    if reply.get("error") == "unknown_project":
-        return (
-            f"{base_url} goes through the nebo gateway, which has no running "
-            f"project by that name (running: {_running_projects(reply)}). "
-            + _INSTEAD_OF_THE_GATEWAY
+    try:
+        reply = json.loads(error.read().decode("utf-8"))
+    except Exception:
+        reply = None
+    if isinstance(reply, dict) and reply.get("error") == "unknown_project":
+        running = ", ".join(str(n) for n in reply.get("projects") or []) or "none"
+        return NotADaemonError(
+            f"{address} goes through the nebo gateway, which has no running "
+            f"project by that name (running: {running}). {advice}"
         )
-    return (
-        f"{base_url} is the nebo gateway, not a daemon — it only routes "
-        "browsers to each project's daemon. " + _INSTEAD_OF_THE_GATEWAY
+    return NotADaemonError(
+        f"{address} is the nebo gateway, not a daemon — it only routes "
+        f"browsers to each project's daemon. {advice}"
     )
 
 
@@ -214,16 +198,13 @@ class NetworkTransport:
         self._buffered_bytes = 0
         self._budget_lock = threading.Lock()
         self._dropped_events = 0
-        # Policy rejection (daemon in local-only mode). `_fatal` stops the
-        # flush loop from retrying forever the way a transient outage would;
-        # `_policy_error` carries the message init() raises as
-        # DaemonLocalOnlyError. Set at connect (fail-fast) or on a mid-run 409.
+        # Policy rejection: the target will never accept this run (a daemon
+        # in local-only mode, or the gateway rather than a daemon). `_fatal`
+        # stops the flush loop from retrying forever the way a transient
+        # outage would; `_policy_error` is the exception init() raises. Set
+        # at connect (fail-fast) or on a mid-run 409.
         self._fatal = False
-        self._policy_error: Optional[str] = None
-        # The exception type init() raises for it: a local-only daemon by
-        # default, NotADaemonError when the address turned out to be the
-        # gateway.
-        self._policy_exc: type = DaemonLocalOnlyError
+        self._policy_error: Optional[Exception] = None
         # Reconnect pacing for the flush loop (test-overridable).
         self._reconnect_backoff_initial = 1.0
         self._reconnect_backoff_max = 30.0
@@ -290,7 +271,9 @@ class NetworkTransport:
                     # A local-only daemon won't accept our runs — fail fast
                     # instead of buffering events that will never be accepted.
                     if body.get("mode") == "local":
-                        self._policy_error = _local_only_message(self._base_url)
+                        self._policy_error = DaemonLocalOnlyError(
+                            _local_only_message(self._base_url)
+                        )
                         self._fatal = True
                         self._connected = False
                         return False
@@ -300,13 +283,9 @@ class NetworkTransport:
         except urllib.error.HTTPError as e:
             # The gateway answers /health with a marked 404. That is a wrong
             # address, not an outage: retrying forever would never succeed.
-            try:
-                reply = gateway_reply(e.read())
-            except Exception:
-                reply = None
-            if reply is not None:
-                self._policy_error = _gateway_message(self._base_url, reply)
-                self._policy_exc = NotADaemonError
+            refusal = gateway_refusal(e, self._base_url, USE_FILE_MODE_INSTEAD)
+            if refusal is not None:
+                self._policy_error = refusal
                 self._fatal = True
         except Exception:
             pass
@@ -643,7 +622,9 @@ class NetworkTransport:
             # The daemon restarted into local-only mode mid-run: fatal, not a
             # transient outage. Stop retrying rather than buffer forever.
             if resp.status == 409 and b"daemon_local_only" in payload:
-                self._policy_error = _local_only_message(self._base_url)
+                self._policy_error = DaemonLocalOnlyError(
+                    _local_only_message(self._base_url)
+                )
                 self._fatal = True
             return False, RuntimeError(f"HTTP {resp.status}")
         except Exception as exc:

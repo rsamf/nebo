@@ -33,7 +33,6 @@ from nebo.server.workspace import (
 )
 
 
-
 def _get_version() -> str:
     """Resolve the installed package version (git-tag-derived via hatch-vcs).
     Falls back to "unknown" for an uninstalled source checkout."""
@@ -60,18 +59,28 @@ def _daemon_answers(address: str) -> bool:
         return False
 
 
-def _daemon_command(bind_args: list[str], log_level: str = "info") -> list[str]:
-    """The command line that runs one daemon process.
+def _wait_until(done, timeout: float, tick: float = 0.02) -> bool:
+    """Poll ``done()`` until it is true or ``timeout`` seconds pass."""
+    deadline = time.monotonic() + timeout
+    while not done():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(tick)
+    return True
+
+
+def _daemon_command(bind: dict, log_level: str) -> list[str]:
+    """The command line that runs one daemon process, for the same ``bind``
+    the foreground path hands to `launch.run_daemon`.
 
     Goes through nebo.server.launch, never `python -m uvicorn`: uvicorn's
     own entry points delete the socket file on any exit, including a failed
     start, which would take out a live daemon's socket (see that module).
     """
-    return [
-        sys.executable, "-m", "nebo.server.launch",
-        *bind_args,
-        "--log-level", log_level,
-    ]
+    args = [sys.executable, "-m", "nebo.server.launch"]
+    for name, value in bind.items():
+        args += [f"--{name}", str(value)]
+    return [*args, "--log-level", log_level]
 
 
 def _socket_ui_line(project: str, no_gateway: bool) -> str:
@@ -79,37 +88,66 @@ def _socket_ui_line(project: str, no_gateway: bool) -> str:
     prints is actually being served. The gateway exits a minute after the
     last daemon it saw and a daemon may have been started with
     --no-gateway, so the URL is only printed once a gateway is known up."""
+    from nebo.core import registry
+
+    path = f"{registry.PROJECT_PREFIX}{project}/"
     if no_gateway:
         return (
             "  UI: no gateway started — run `nebo gateway` to open "
-            f"/p/{project}/ in a browser"
+            f"{path} in a browser"
         )
-    from nebo.server import gateway as _gateway
+    from nebo.server.gateway import ensure_gateway
 
-    ok, detail = _gateway.ensure_gateway()
+    ok, detail = ensure_gateway()
     if ok:
-        return f"  UI: {detail}/p/{project}/"
+        return f"  UI: {registry.project_ui_url(project)}"
     # The daemon is still fully usable from the CLI/MCP over its socket;
     # only the browser entry point is missing.
     return (
         f"  UI: gateway unavailable ({detail}) — run "
-        f"`nebo gateway --port <free port>` to open /p/{project}/"
+        f"`nebo gateway --port <free port>` to open {path}"
     )
 
 
+def _print_already_running(entry, no_gateway: bool) -> None:
+    print(f"Nebo daemon already running for this workspace (PID {entry.pid})")
+    print(f"  workspace: {entry.workspace}")
+    if entry.socket:
+        print(_socket_ui_line(entry.name, no_gateway))
+    else:
+        print(f"  UI: {entry.ui_url}")
+    print("  Stop it with `nebo stop`.")
+
+
+def _await_daemon(proc: subprocess.Popen, key: str, timeout: float = 10.0):
+    """Watch a just-spawned background daemon come up.
+
+    Returns ``(outcome, entry)``: ``"started"`` (it holds the workspace and
+    answers), ``"lost"`` (another `nebo serve` won the start race between
+    our pre-check and now — ``entry`` is the winner), ``"died"``, or
+    ``"pending"`` (still starting when ``timeout`` ran out).
+    """
+    from nebo.core import registry
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        entry = registry.lookup(key)
+        if entry is not None and entry.pid != proc.pid:
+            return "lost", entry
+        if entry is not None and _daemon_answers(entry.address):
+            return "started", entry
+        if proc.poll() is not None:
+            return "died", None
+        time.sleep(0.02)
+    return "pending", None
+
+
 def _log_tail(path: Path, lines: int = 5) -> str:
-    """The part of a daemon's startup log worth showing inline: the
-    exception line when it died with a traceback (the frames stay in the
-    log file), otherwise its last few lines."""
+    """The last few lines a background daemon wrote before it died."""
     try:
-        text = path.read_text(errors="replace").strip()
+        rows = [row for row in path.read_text(errors="replace").splitlines() if row.strip()]
     except OSError:
         return ""
-    rows = [row for row in text.splitlines() if row.strip()]
-    if not rows:
-        return ""
-    if any(row.startswith("Traceback (most recent call last)") for row in rows):
-        return rows[-1].strip()
     return "\n".join(rows[-lines:])
 
 
@@ -129,7 +167,8 @@ def cmd_serve(args: argparse.Namespace) -> None:
         args.port is not None or args.host is not None or registry.fcntl is None
     )
     host = args.host or "localhost"
-    port = args.port if args.port is not None else 7861
+    port = args.port if args.port is not None else registry.DEFAULT_GATEWAY_PORT
+    no_gateway = getattr(args, "no_gateway", False)
 
     # --no-store and --store-dir were removed; emit a clear error if someone
     # still passes them (they'd be caught by argparse as unknown args, but
@@ -151,19 +190,13 @@ def cmd_serve(args: argparse.Namespace) -> None:
         sys.exit(2)
     logdir_remote = is_remote_uri(logdir_key)
     ws_key = workspace_key(logdir_key)
-    ws_name = project_name(logdir_key, ws_key)
+    ws_name = project_name(logdir_key)
 
     # The refusal is scoped to THIS workspace. Another project's daemon —
     # whatever port or socket it holds — is none of our business.
     holder = registry.lookup(ws_key)
     if holder is not None:
-        print(f"Nebo daemon already running for this workspace (PID {holder.pid})")
-        print(f"  workspace: {holder.workspace}")
-        if holder.socket:
-            print(_socket_ui_line(holder.name, getattr(args, "no_gateway", False)))
-        else:
-            print(f"  UI: {holder.ui_url}")
-        print("  Stop it with `nebo stop`.")
+        _print_already_running(holder, no_gateway)
         return
 
     remote = getattr(args, "remote", None)
@@ -275,15 +308,13 @@ def cmd_serve(args: argparse.Namespace) -> None:
     if getattr(args, "idle_timeout", None):
         os.environ["NEBO_IDLE_TIMEOUT"] = str(args.idle_timeout)
 
-    # How the daemon is reached. The daemon process itself claims the
-    # workspace in the registry (NEBO_REGISTER) — it has to be the one
-    # holding the lock, and it must take it before binding.
-    os.environ["NEBO_REGISTER"] = "1"
-    sock = None
+    # How the daemon is reached. The same `bind` goes to the launcher either
+    # way (argv in the background, kwargs in the foreground); the launcher —
+    # the daemon process itself — claims the workspace in the registry.
     if direct:
-        from nebo.server.gateway import _port_in_use
+        from nebo.server.gateway import port_in_use
 
-        if _port_in_use(port):
+        if port_in_use(port):
             print(
                 f"nebo serve: port {port} is already in use.\n"
                 "  Pick another with --port, or drop --port/--host to run on a "
@@ -291,21 +322,21 @@ def cmd_serve(args: argparse.Namespace) -> None:
                 file=sys.stderr,
             )
             sys.exit(2)
-        os.environ["NEBO_DAEMON_PORT"] = str(port)
-        os.environ["NEBO_DAEMON_HOST"] = host
-        os.environ.pop("NEBO_SOCKET", None)
-        shown_host = "localhost" if host in ("0.0.0.0", "::") else host
-        ui_line = f"  UI: http://{shown_host}:{port}/"
+        bind = {"host": host, "port": port}
+        where = f"{host}:{port}"
+
+        def ui_line() -> str:
+            return f"  UI: http://{registry.display_host(host)}:{port}/"
     else:
         try:
-            sock = str(registry.socket_path(ws_key))
+            bind = {"uds": str(registry.socket_path(ws_key))}
         except registry.RegistryError as e:
             print(f"nebo serve: {e}", file=sys.stderr)
             sys.exit(2)
-        os.environ["NEBO_SOCKET"] = sock
-        os.environ.pop("NEBO_DAEMON_PORT", None)
-        os.environ.pop("NEBO_DAEMON_HOST", None)
-        ui_line = _socket_ui_line(ws_name, getattr(args, "no_gateway", False))
+        where = f"project {ws_name}"
+
+        def ui_line() -> str:
+            return _socket_ui_line(ws_name, no_gateway)
 
     # Say what the daemon is serving and, for an archive, that it only reads
     # it — otherwise the first refused `nebo groups add` is a surprise.
@@ -313,74 +344,58 @@ def cmd_serve(args: argparse.Namespace) -> None:
         f"  workspace: {logdir_key}"
         + (" (read-only archive)" if logdir_remote else "")
     )
-    where = f"{host}:{port}" if direct else f"project {ws_name}"
-    bind_args = ["--host", host, "--port", str(port)] if direct else ["--uds", sock]
-    bind_kwargs = {"host": host, "port": port} if direct else {"uds": sock}
 
     if args.daemon:
-        # Background mode. Every NEBO_* var (logdir, mode, cache, auth,
-        # registration) was written to os.environ above; the child inherits.
-        cmd = _daemon_command(bind_args, log_level="warning")
-        # The daemon's output goes to a per-workspace log (truncated on each
-        # start) rather than /dev/null, so a failed start can say why.
+        # Background mode. Every NEBO_* var (logdir, mode, cache, auth) was
+        # written to os.environ above; the child inherits it. Its output goes
+        # to a per-workspace log (truncated on each start) rather than
+        # /dev/null, so a failed start can say why.
         log_path = registry.daemons_dir() / f"{ws_key}.log"
         with open(log_path, "wb") as log:
             proc = subprocess.Popen(
-                cmd,
+                _daemon_command(bind, log_level="warning"),
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
                 start_new_session=True,
                 env=os.environ.copy(),
             )
-
-        # Up = registered (lifespan ran) AND answering (socket bound).
-        for _ in range(100):
-            entry = registry.lookup(ws_key)
-            if entry is not None and entry.pid != proc.pid:
-                # Another `nebo serve` for this workspace won the start race
-                # between our pre-check and now. Ours has already lost in
-                # its lifespan; theirs is the daemon.
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.terminate()
-                print(f"Nebo daemon already running for this workspace (PID {entry.pid})")
-                print(f"  workspace: {entry.workspace}")
-                print(ui_line)
-                return
-            if entry is not None and _daemon_answers(entry.address):
-                print(f"Nebo daemon started for {where} (PID {proc.pid})")
-                print(workspace_line)
-                print(ui_line)
-                return
-            if proc.poll() is not None:
-                tail = _log_tail(log_path)
-                print(
-                    f"Nebo daemon failed to start (exit code {proc.returncode})"
-                    + (":" if tail else "."),
-                    file=sys.stderr,
-                )
-                if tail:
-                    for line in tail.splitlines():
-                        print(f"  {line}", file=sys.stderr)
-                print(f"  Full log: {log_path}", file=sys.stderr)
-                sys.exit(1)
-            time.sleep(0.1)
-
-        print(f"Nebo daemon started (PID {proc.pid}), but health check pending...")
+        ui = ui_line()  # may start the gateway — after the spawn, so the two overlap
+        outcome, entry = _await_daemon(proc, ws_key)
+        if outcome == "lost":
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+            _print_already_running(entry, no_gateway)
+            return
+        if outcome == "died":
+            tail = _log_tail(log_path)
+            print(
+                f"Nebo daemon failed to start (exit code {proc.returncode})"
+                + (":" if tail else "."),
+                file=sys.stderr,
+            )
+            for line in tail.splitlines():
+                print(f"  {line}", file=sys.stderr)
+            print(f"  Full log: {log_path}", file=sys.stderr)
+            sys.exit(1)
+        if outcome == "started":
+            print(f"Nebo daemon started for {where} (PID {proc.pid})")
+        else:
+            print(f"Nebo daemon started (PID {proc.pid}), but health check pending...")
+            print(f"  log: {log_path}")
         print(workspace_line)
-        print(ui_line)
-        print(f"  log: {log_path}")
+        print(ui)
     else:
         # Foreground mode
         print(f"Starting Nebo daemon for {where}...")
         print(workspace_line)
-        print(ui_line)
+        print(ui_line())
         print("Press Ctrl+C to stop.\n")
         from nebo.server import launch
 
-        status = launch.run_daemon(log_level="info", **bind_kwargs)
+        status = launch.run_daemon(log_level="info", **bind)
         print("\nNebo daemon stopped.")
         if status:
             sys.exit(status)
@@ -522,31 +537,21 @@ def cmd_status(args: argparse.Namespace) -> None:
                   f"texts={r.get('text_count', 0)}")
 
 
-def _stop_daemon(entry) -> bool:
-    """SIGTERM one registered daemon and wait for it to let go.
-
-    `entry` comes from the registry, which only returns a daemon whose lock
-    is held right now — so the pid is a live nebo daemon, never a recycled
-    one. Nothing is ever stopped by name or by port.
-    """
-    from nebo.core import registry
-
-    if entry.pid <= 1 or entry.pid == os.getpid():
-        return False
-    try:
-        os.kill(entry.pid, signal.SIGTERM)
-    except OSError:
-        return registry.lookup(entry.key) is None
-    for _ in range(50):
-        if registry.lookup(entry.key) is None:
-            return True
-        time.sleep(0.1)
-    return False
+def _terminate(pid: int) -> None:
+    """SIGTERM a pid taken from the registry. The registry only returns a
+    claim whose lock is held right now, so the pid is a live nebo process,
+    never a recycled one. Nothing is ever stopped by name or by port."""
+    if pid > 1 and pid != os.getpid():
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
 
 
 def cmd_stop(args: argparse.Namespace) -> None:
     """Stop this workspace's daemon (or every daemon with --all)."""
     from nebo.core import registry
+    from nebo.server.workspace import served_workspace
 
     if getattr(args, "all", False):
         entries = registry.list_live()
@@ -561,25 +566,29 @@ def cmd_stop(args: argparse.Namespace) -> None:
                 "  Use --workspace PATH to name one, or --all to stop every daemon."
             )
             return
-        from nebo import client
-
-        workspace, entry = client.find_daemon(workspace)
+        workspace, entry = served_workspace(workspace)
         if entry is None:
             print(f"Nebo daemon is not running for {workspace}.")
             return
         entries = [entry]
 
-    for entry in entries:
-        if registry.fcntl is None:
-            # No held lock to prove the recorded pid is still this daemon —
-            # and a recycled pid is someone else's process.
+    if registry.fcntl is None:
+        # No held lock to prove a recorded pid is still its daemon — and a
+        # recycled pid is someone else's process.
+        for entry in entries:
             print(
                 f"{entry.name} is running as PID {entry.pid}; stop it from its "
                 "own terminal (Ctrl+C). `nebo stop` can't verify the PID on "
                 "this platform."
             )
-            continue
-        if _stop_daemon(entry):
+        return
+
+    # Signal them all, then wait once: N daemons take one shutdown's time.
+    for entry in entries:
+        _terminate(entry.pid)
+    _wait_until(lambda: all(registry.lookup(e.key) is None for e in entries), 5.0)
+    for entry in entries:
+        if registry.lookup(entry.key) is None:
             print(f"Stopped {entry.name} (PID {entry.pid})")
         else:
             print(
@@ -611,8 +620,8 @@ def cmd_projects(args: argparse.Namespace) -> None:
         print(f"{e.name}  (PID {e.pid})")
         print(f"  workspace: {e.workspace}")
         print(f"  UI: {e.ui_url}")
-    if gateway and gateway.get("port"):
-        print(f"\nGateway: http://localhost:{gateway['port']}/ (PID {gateway.get('pid')})")
+    if gateway:
+        print(f"\nGateway: {registry.gateway_url()}/ (PID {gateway['pid']})")
     else:
         print("\nGateway: not running" + (
             " — start it with `nebo gateway`" if any(e.socket for e in entries) else ""
@@ -623,44 +632,26 @@ def cmd_gateway(args: argparse.Namespace) -> None:
     """Run (or stop) the browser gateway that fronts every project."""
     from nebo.core import registry
 
+    info = registry.gateway_info()
     if getattr(args, "action", "run") == "stop":
-        info = registry.gateway_info()
-        pid = (info or {}).get("pid")
-        if not pid:
+        if not info:
             print("Nebo gateway is not running.")
             return
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
-        for _ in range(50):
-            if registry.gateway_info() is None:
-                break
-            time.sleep(0.1)
-        print(f"Stopped the nebo gateway (PID {pid})")
+        _terminate(info["pid"])
+        _wait_until(lambda: registry.gateway_info() is None, 5.0)
+        print(f"Stopped the nebo gateway (PID {info['pid']})")
         return
-
-    from nebo.server import gateway as _gateway
-
-    argv = []
-    if getattr(args, "host", None):
-        argv += ["--host", args.host]
-    if getattr(args, "port", None) is not None:
-        argv += ["--port", str(args.port)]
-    info = registry.gateway_info()
-    if info and info.get("port"):
-        print(
-            f"A nebo gateway is already running on port {info['port']} "
-            f"(PID {info.get('pid')}).\n"
-            "  Stop it first with `nebo gateway stop` to restart it with "
-            "different options.",
-            file=sys.stderr,
-        )
+    if info:
+        print(f"nebo gateway: {registry.GatewayRunningError(info)}", file=sys.stderr)
         sys.exit(1)
-    shown = args.host if getattr(args, "host", None) else "localhost"
-    print(f"Nebo gateway on http://{shown}:{args.port or registry.gateway_port()}/")
+
+    from nebo.server import gateway
+
+    host = args.host or "localhost"
+    port = args.port if args.port is not None else registry.gateway_port()
+    print(f"Nebo gateway on http://{host}:{port}/")
     print("Press Ctrl+C to stop.\n")
-    sys.exit(_gateway.main(argv))
+    sys.exit(gateway.run(host, port))
 
 
 def cmd_text_ls(args: argparse.Namespace) -> None:
@@ -1601,11 +1592,10 @@ _COMMAND_GROUPS: list[tuple[str, list[str]]] = [
 _HIDDEN_COMMANDS: set[str] = {"mcp-stdio"}
 
 
-def _apply_grouped_help(parser: argparse.ArgumentParser, subparsers) -> None:
+def _apply_grouped_help(parser: argparse.ArgumentParser, helps: dict[str, str]) -> None:
     """Replace argparse's flat `{a,b,c,...}` command list with grouped
-    headings. The one-line help of each command still comes from its own
-    `add_parser(help=...)`, so there is a single place to edit it."""
-    helps = {action.dest: (action.help or "") for action in subparsers._choices_actions}
+    headings. ``helps`` is each command's one-line help, recorded where the
+    command is registered, so there is a single place to edit it."""
     width = max(len(name) for _, names in _COMMAND_GROUPS for name in names) + 2
     lines = [_DESCRIPTION]
     for heading, names in _COMMAND_GROUPS:
@@ -1650,7 +1640,6 @@ def _build_parser() -> argparse.ArgumentParser:
         version=f"nebo {_get_version()}",
         help="Show the nebo version and exit",
     )
-    parser.add_argument("--port", type=int, default=None, help=argparse.SUPPRESS)
     # help=SUPPRESS drops argparse's own flat listing; _apply_grouped_help
     # (at the end of this function) puts the grouped one in its place.
     # prog= is explicit because argparse otherwise derives each subcommand's
@@ -1661,9 +1650,14 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="command", metavar="<command>", help=argparse.SUPPRESS,
         prog="nebo", parser_class=argparse.ArgumentParser,
     )
+    helps: dict[str, str] = {}
+
+    def add_command(name: str, **kwargs) -> argparse.ArgumentParser:
+        helps[name] = kwargs.get("help") or ""
+        return subparsers.add_parser(name, **kwargs)
 
     # serve
-    p_serve = subparsers.add_parser("serve", help="Start the persistent daemon server")
+    p_serve = add_command("serve", help="Start the persistent daemon server")
     p_serve.add_argument(
         "--host", default=None,
         help="Bind TCP on this interface and serve the UI directly (direct "
@@ -1757,7 +1751,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     # cache
-    p_cache = subparsers.add_parser(
+    p_cache = add_command(
         "cache", help="Inspect or delete the daemon's SQLite cache databases",
     )
     cache_sub = p_cache.add_subparsers(dest="cache_command")
@@ -1773,12 +1767,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cache_clear.add_argument("--cache-dir", help=argparse.SUPPRESS)
 
     # status
-    p_status = subparsers.add_parser(
+    p_status = add_command(
         "status", parents=[_common_conn_parser()], help="Show daemon status",
     )
 
     # stop
-    p_stop = subparsers.add_parser(
+    p_stop = add_command(
         "stop", help="Stop this workspace's daemon (--all for every daemon)",
     )
     p_stop.add_argument(
@@ -1789,13 +1783,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_stop.add_argument("--all", action="store_true", help="Stop every running nebo daemon")
 
     # projects
-    p_projects = subparsers.add_parser(
+    p_projects = add_command(
         "projects", help="List the nebo daemons running on this machine",
     )
     p_projects.add_argument("--json", action="store_true", help="Emit JSON")
 
     # gateway
-    p_gateway = subparsers.add_parser(
+    p_gateway = add_command(
         "gateway",
         help="Run the browser gateway that serves every project from one port",
     )
@@ -1815,13 +1809,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     # load
-    p_load = subparsers.add_parser(
+    p_load = add_command(
         "load", parents=[_common_conn_parser()], help="Load a .nebo file into the daemon",
     )
     p_load.add_argument("file", help="Path to .nebo file")
 
     # mcp
-    p_mcp = subparsers.add_parser("mcp", help="Print MCP config for Claude Code")
+    p_mcp = add_command("mcp", help="Print MCP config for Claude Code")
     p_mcp.add_argument(
         "--port", type=int, default=None,
         help="Pin the MCP bridge to a daemon on this TCP port. Default: none "
@@ -1834,11 +1828,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     # mcp-stdio (internal)
-    p_mcp_stdio = subparsers.add_parser("mcp-stdio", help="Run MCP stdio transport")
+    p_mcp_stdio = add_command("mcp-stdio", help="Run MCP stdio transport")
     p_mcp_stdio.add_argument("--port", type=int, default=None)
 
     # skills
-    p_skills = subparsers.add_parser(
+    p_skills = add_command(
         "skills", help="List or install nebo-shipped agent skills",
     )
     skills_subparsers = p_skills.add_subparsers(dest="skills_action")
@@ -1863,7 +1857,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     # runs
-    p_runs = subparsers.add_parser("runs", help="Inspect runs")
+    p_runs = add_command("runs", help="Inspect runs")
     runs_sub = p_runs.add_subparsers(dest="runs_action", required=True)
     runs_sub.add_parser(
         "list",
@@ -1895,13 +1889,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     # tree
-    p_tree = subparsers.add_parser(
+    p_tree = add_command(
         "tree", parents=[_common_conn_parser()],
         help="Render the run tree (groups + runs)",
     )
 
     # groups
-    p_groups = subparsers.add_parser("groups", help="Manage run groups and docs")
+    p_groups = add_command("groups", help="Manage run groups and docs")
     groups_sub = p_groups.add_subparsers(dest="groups_action", required=True)
     p_g_add = groups_sub.add_parser(
         "add", parents=[_common_conn_parser()], help="Create a group (with ancestors)"
@@ -1948,24 +1942,24 @@ def _build_parser() -> argparse.ArgumentParser:
     p_d_rm.add_argument("name")
 
     # graph
-    p_graph = subparsers.add_parser("graph", help="Inspect the DAG")
+    p_graph = add_command("graph", help="Inspect the DAG")
     graph_sub = p_graph.add_subparsers(dest="graph_action", required=True)
     p_gs = graph_sub.add_parser("show", parents=[_common_conn_parser()], help="Show DAG nodes and edges")
     p_gs.add_argument("--run", help="Run id (latest if omitted)")
 
     # loggables
-    p_logg = subparsers.add_parser("loggables", help="Inspect a loggable")
+    p_logg = add_command("loggables", help="Inspect a loggable")
     logg_sub = p_logg.add_subparsers(dest="loggables_action", required=True)
     p_ls = logg_sub.add_parser("show", parents=[_common_conn_parser()], help="Show a loggable's status")
     p_ls.add_argument("loggable_id")
     p_ls.add_argument("--run", help="Run id (latest if omitted)")
 
     # describe
-    p_desc = subparsers.add_parser("describe", parents=[_common_conn_parser()], help="Print the workflow description")
+    p_desc = add_command("describe", parents=[_common_conn_parser()], help="Print the workflow description")
     p_desc.add_argument("--run", help="Run id (latest if omitted)")
 
     # alerts
-    p_alerts = subparsers.add_parser("alerts", help="Manage alert rules")
+    p_alerts = add_command("alerts", help="Manage alert rules")
     alerts_sub = p_alerts.add_subparsers(dest="alerts_action", required=True)
 
     p_als = alerts_sub.add_parser("ls", parents=[_common_conn_parser()], help="List alert rules and code-fired alerts")
@@ -1997,7 +1991,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_alrm.add_argument("rule_id")
 
     # metrics
-    p_metrics = subparsers.add_parser("metrics", help="Read or write metrics")
+    p_metrics = add_command("metrics", help="Read or write metrics")
     metrics_sub = p_metrics.add_subparsers(dest="metrics_action", required=True)
 
     p_ml = metrics_sub.add_parser("list", parents=[_common_conn_parser()], help="List metric names per loggable")
@@ -2025,7 +2019,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # text / images / audio  (each has a "log" write action; text also reads)
     def _add_log_subparser(name: str):
-        p = subparsers.add_parser(name, help=f"Read/write {name} entries")
+        p = add_command(name, help=f"Read/write {name} entries")
         sub = p.add_subparsers(dest=f"{name}_action", required=True)
         plog = sub.add_parser("log", parents=[_common_conn_parser()], help=f"Write {name} entries")
         plog.add_argument("--entries-json", required=True, help="JSON list of entries")
@@ -2060,7 +2054,7 @@ def _build_parser() -> argparse.ArgumentParser:
         )
 
     # actions: read-only view of the 3D scene modality
-    p_actions = subparsers.add_parser(
+    p_actions = add_command(
         "actions", help="List a run's 3D scenes and body models",
     )
     actions_sub = p_actions.add_subparsers(dest="actions_action", required=True)
@@ -2080,7 +2074,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     # deploy
-    p_deploy = subparsers.add_parser(
+    p_deploy = add_command(
         "deploy",
         help="Deploy the nebo daemon to a Hugging Face Space",
     )
@@ -2100,7 +2094,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_deploy.add_argument("--write", choices=["public", "private"], default="private", help="Write access mode (default: private — token required to push events / control runs).")
     p_deploy.add_argument("--no-wait", dest="wait", action="store_false", default=True, help="Return as soon as files are uploaded; don't wait for the Space rebuild to finish.")
 
-    _apply_grouped_help(parser, subparsers)
+    _apply_grouped_help(parser, helps)
     return parser
 
 

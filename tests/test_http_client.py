@@ -260,9 +260,14 @@ import pytest
 
 from nebo import client as nebo_client
 from nebo.client import NoDaemonError
-from nebo.core.registry import Entry, Registration
 from nebo.core.unixhttp import unix_url
-from nebo.server.workspace import normalize_workspace, project_name, workspace_key
+from nebo.server.workspace import (
+    normalize_workspace,
+    project_name,
+    served_workspace,
+    workspace_key,
+)
+from tests.conftest import register_daemon as _register
 from tests.unixserver import unix_http_server
 
 
@@ -273,14 +278,6 @@ def project(tmp_path, monkeypatch) -> str:
     monkeypatch.delenv("NEBO_CLI_URL", raising=False)
     monkeypatch.delenv("NEBO_CLI_PORT", raising=False)
     return normalize_workspace(ws)
-
-
-def _register(ws: str, *, socket=None, port=None) -> Registration:
-    key = workspace_key(ws)
-    return Registration.acquire(Entry(
-        key=key, name=project_name(ws, key), workspace=ws, pid=os.getpid(),
-        socket=socket, port=port,
-    ))
 
 
 def _fake_7861(monkeypatch, *, health=None, error=None) -> list[str]:
@@ -425,7 +422,7 @@ def test_every_low_level_helper_accepts_workspace(project):
 
 
 def test_daemon_info_for_socket_daemon(project, monkeypatch):
-    name = project_name(project, workspace_key(project))
+    name = project_name(project)
     monkeypatch.setenv("NEBO_GATEWAY_PORT", "9100")
 
     def respond(seen):
@@ -502,7 +499,7 @@ def test_workspace_given_as_project_dir_finds_its_daemon(project):
     try:
         project_dir = str(Path(project).parent)
         assert _resolve_url(workspace=project_dir) == "http://localhost:9010"
-        assert nebo_client.find_daemon(project_dir)[0] == project
+        assert served_workspace(project_dir)[0] == project
     finally:
         reg.release()
 

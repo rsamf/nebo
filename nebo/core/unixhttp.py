@@ -6,15 +6,11 @@ place a daemon URL already does on the CLI/MCP side (``--url``,
 ``NEBO_CLI_URL``). The SDK is not a consumer: it reaches a local daemon by
 writing files, and ``nb.init(uri="unix://…")`` is rejected.
 
-    unix://<percent-encoded absolute socket path>[/path-prefix]
+    unix://<percent-encoded absolute socket path>
 
-Two entry points, matching the two ways nebo already speaks HTTP:
-
-- :func:`urlopen` — a drop-in for ``urllib.request.urlopen`` that also
-  understands ``unix://``. Every other scheme is handed to the real
-  ``urllib.request.urlopen`` untouched.
-- :class:`UnixHTTPConnection` — the ``http.client`` connection underneath
-  it, usable directly by a caller that manages keep-alive itself.
+:func:`urlopen` is a drop-in for ``urllib.request.urlopen`` that also
+understands ``unix://``; every other scheme is handed to the real
+``urllib.request.urlopen`` untouched.
 """
 
 from __future__ import annotations
@@ -26,8 +22,7 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-SCHEME = "unix"
-_PREFIX = f"{SCHEME}://"
+_PREFIX = "unix://"
 
 
 def is_unix_url(url: object) -> bool:
@@ -40,28 +35,12 @@ def unix_url(socket_path: Any) -> str:
     return _PREFIX + urllib.parse.quote(path, safe="")
 
 
-def parse_unix_url(url: str) -> tuple[str, str]:
-    """Split a ``unix://`` URL into ``(socket_path, path_prefix)``.
-
-    Parsed by hand: ``urlsplit().hostname`` lowercases, which would corrupt
-    a case-sensitive socket path.
-    """
-    if not is_unix_url(url):
-        raise ValueError(f"not a unix:// URL: {url!r}")
-    netloc, _, rest = url[len(_PREFIX):].partition("/")
-    prefix = ("/" + rest).rstrip("/") if rest else ""
-    return urllib.parse.unquote(netloc), prefix
-
-
-class UnixHTTPConnection(http.client.HTTPConnection):
+class _UnixHTTPConnection(http.client.HTTPConnection):
     """``http.client.HTTPConnection`` over an ``AF_UNIX`` stream socket.
+    urllib hands it the URL's host already percent-decoded: the socket path."""
 
-    ``host`` is the socket path, raw or percent-encoded (urllib hands its
-    handlers the decoded form, a ``unix://`` netloc is the encoded one).
-    """
-
-    def __init__(self, host: str, port: Any = None, timeout: Any = socket._GLOBAL_DEFAULT_TIMEOUT, **kwargs: Any) -> None:
-        self.socket_path = host if host.startswith("/") else urllib.parse.unquote(host)
+    def __init__(self, host: str, timeout: Any = socket._GLOBAL_DEFAULT_TIMEOUT, **kwargs: Any) -> None:
+        self.socket_path = host
         super().__init__("localhost", timeout=timeout, **kwargs)
 
     def connect(self) -> None:
@@ -80,7 +59,7 @@ class _UnixHandler(urllib.request.AbstractHTTPHandler):
     """Teaches a urllib opener the ``unix`` scheme."""
 
     def unix_open(self, req: urllib.request.Request):
-        return self.do_open(UnixHTTPConnection, req)
+        return self.do_open(_UnixHTTPConnection, req)
 
     def unix_request(self, req: urllib.request.Request):
         # Otherwise urllib sends the socket path as the Host header.

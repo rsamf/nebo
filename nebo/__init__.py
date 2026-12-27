@@ -219,7 +219,7 @@ def init(
             # A local-only daemon is a hard misconfiguration — surface it at
             # init() rather than silently buffering events that never land.
             if transport._policy_error:
-                raise transport._policy_exc(transport._policy_error)
+                raise transport._policy_error
             print(
                 f"warning: could not reach nebo daemon at {dest}. "
                 "events will be buffered locally and dropped on exit.",
@@ -313,7 +313,7 @@ def _create_run_transport(
             )
             if not transport.connect():
                 if transport._policy_error:
-                    raise transport._policy_exc(transport._policy_error)
+                    raise transport._policy_error
                 print(
                     f"warning: could not reach nebo daemon at {dest}. "
                     "events will be buffered locally and dropped on exit.",

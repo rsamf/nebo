@@ -215,13 +215,13 @@ def idle_expired(
 ) -> bool:
     """Whether an ``--idle-timeout`` daemon should exit.
 
-    Idle means nothing in flight and nothing recent: ``busy`` counts open
-    WebSockets (a browser tab left on a run is a user still watching it) and
-    requests still being served (``nebo runs wait`` is one long-poll — a
-    daemon that exits under it stops accepting connections while still
-    holding its workspace lock). Beyond that, no HTTP request (``/health``
-    excepted — listing projects must not keep them alive) and no ingest from
-    any source for ``timeout`` seconds. ``timeout <= 0`` disables the check.
+    Idle means nothing in flight and nothing recent. ``busy`` is the number
+    of requests and WebSockets being served right now: an open browser tab is
+    a user still watching, and ``nebo runs wait`` is one long-poll — a daemon
+    that exits under it stops accepting connections while still holding its
+    workspace claim. Beyond that, no request (``/health`` excepted — listing
+    projects must not keep them alive) and no ingest from any source has
+    finished within ``timeout`` seconds. ``timeout <= 0`` disables the check.
     """
     if timeout <= 0 or busy > 0:
         return False
@@ -436,7 +436,7 @@ class DaemonState:
         # (SIGTERM to itself, which uvicorn turns into a graceful exit); it
         # is an attribute so tests can observe the request instead.
         self.last_activity: float = time.monotonic()
-        # Requests/WebSockets currently being served (/health excluded).
+        # Requests and WebSockets currently being served (/health excluded).
         self.inflight: int = 0
         self._shutdown: Any = lambda: os.kill(os.getpid(), signal.SIGTERM)
         # Set by the lifespan when the directory watcher starts. Read-access
@@ -1931,34 +1931,6 @@ def create_daemon_app(state: DaemonState | None = None, port: int | None = None)
 
     @asynccontextmanager
     async def lifespan(app):
-        # Claim the workspace before anything else. uvicorn binds only after
-        # lifespan startup, and binding a Unix socket unlinks whatever file
-        # is at that path — so a second daemon must lose HERE, or it would
-        # delete the live daemon's socket on its way to failing.
-        registration = None
-        if os.environ.get("NEBO_REGISTER") and state.workspace is not None:
-            from nebo.core.registry import Entry, Registration
-
-            uri = state.workspace.uri
-            key = workspace_key(uri)
-            sock = os.environ.get("NEBO_SOCKET") or None
-            port_env = os.environ.get("NEBO_DAEMON_PORT")
-            try:
-                from nebo import __version__ as nebo_version
-            except Exception:
-                nebo_version = ""
-            registration = Registration.acquire(Entry(
-                key=key,
-                name=project_name(uri, key),
-                workspace=uri,
-                pid=os.getpid(),
-                socket=sock,
-                port=int(port_env) if (port_env and not sock) else None,
-                host=None if sock else (os.environ.get("NEBO_DAEMON_HOST") or None),
-                started_at=time.time(),
-                version=nebo_version,
-            ))
-
         watcher = None
         watcher_task = None
         if state.workspace is not None and state._watch:
@@ -2020,7 +1992,7 @@ def create_daemon_app(state: DaemonState | None = None, port: int | None = None)
                     await asyncio.sleep(tick)
                     if idle_expired(
                         time.monotonic(), state.last_activity,
-                        len(state._ws_clients) + state.inflight, idle_timeout,
+                        state.inflight, idle_timeout,
                     ):
                         logger.info(
                             "nebo daemon idle for %.0fs — shutting down",
@@ -2056,8 +2028,6 @@ def create_daemon_app(state: DaemonState | None = None, port: int | None = None)
                 await watcher_task
             if state.cache is not None:
                 state.cache.close()
-            if registration is not None:
-                registration.release()
 
     app = FastAPI(title="Nebo Daemon Server", lifespan=lifespan)
     app.state.daemon = state
@@ -2097,10 +2067,9 @@ def create_daemon_app(state: DaemonState | None = None, port: int | None = None)
             if scope["type"] not in ("http", "websocket") or scope.get("path") == "/health":
                 await self.app(scope, receive, send)
                 return
-            # Counted while in flight and stamped again on the way out: a
-            # long-poll must hold the daemon up for its whole duration, and
-            # the idle clock starts when it ends, not when it began.
-            state.last_activity = time.monotonic()
+            # Counted while in flight and stamped on the way out: a long-poll
+            # or an open WebSocket holds the daemon up for its whole duration,
+            # and the idle clock starts when it ends, not when it began.
             state.inflight += 1
             try:
                 await self.app(scope, receive, send)
@@ -2160,19 +2129,22 @@ def create_daemon_app(state: DaemonState | None = None, port: int | None = None)
                 return JSONResponse(status_code=401, content={"error": "unauthorized"})
             return await call_next(request)
 
+    # Workspace identity lets a client verify it reached the daemon it meant
+    # to — a port or a stale registry entry proves nothing. /health is
+    # ungated by design, so an auth-enabled daemon keeps its path / bucket
+    # URI to itself; the key is all a client needs.
+    ws_uri = state.workspace.uri if state.workspace is not None else None
+    identity = {
+        "workspace": None if expected_token else ws_uri,
+        "workspace_key": workspace_key(ws_uri) if ws_uri else None,
+        "project": project_name(ws_uri) if ws_uri else None,
+    }
+
     @app.get("/health")
     async def health():
-        # Workspace identity lets a client verify it reached the daemon it
-        # meant to — a port or a stale registry entry proves nothing.
-        ws_uri = state.workspace.uri if state.workspace is not None else None
-        ws_key = workspace_key(ws_uri) if ws_uri else None
         return {
             "status": "ok",
-            # /health is ungated by design, so an auth-enabled daemon keeps
-            # its path / bucket URI to itself; the key is all a client needs.
-            "workspace": None if expected_token else ws_uri,
-            "workspace_key": ws_key,
-            "project": project_name(ws_uri, ws_key) if ws_key else None,
+            **identity,
             "timestamp": time.time(),
             "active_run": state.active_run_id,
             "total_runs": len(state.runs),

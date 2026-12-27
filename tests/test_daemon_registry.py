@@ -1,5 +1,5 @@
-"""Daemon-side project plumbing: /health identity, registry registration,
-idle shutdown."""
+"""Daemon-side project plumbing: /health identity, the launcher's registry
+claim, idle shutdown."""
 
 from __future__ import annotations
 
@@ -11,7 +11,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from nebo.core import registry
-from nebo.core.registry import DaemonRunningError, Entry, Registration
+from nebo.core.registry import Entry, Registration
+from nebo.server import launch
 from nebo.server.daemon import DaemonState, create_daemon_app, idle_expired
 from nebo.server.workspace import normalize_workspace, project_name, workspace_key
 
@@ -36,7 +37,7 @@ def test_health_reports_workspace_identity(logdir):
     key = workspace_key(logdir)
     assert body["workspace"] == ws
     assert body["workspace_key"] == key
-    assert body["project"] == project_name(ws, key) == f"proj-{key[:4]}"
+    assert body["project"] == project_name(ws) == f"proj-{key[:4]}"
     assert body["mode"] == "local"
 
 
@@ -48,44 +49,62 @@ def test_health_without_workspace_reports_none():
     assert body["project"] is None
 
 
-def test_no_registration_without_env(logdir):
-    """The Dockerfile's bare `uvicorn --factory` launch sets no NEBO_REGISTER."""
+def test_the_app_alone_registers_nothing(logdir):
+    """The Dockerfile's bare `uvicorn --factory` launch never goes through
+    the launcher: one daemon on a known port needs no registry entry."""
     with TestClient(create_daemon_app()):
         assert registry.list_live() == []
 
 
-def test_registers_socket_on_startup_and_releases_on_shutdown(logdir, monkeypatch):
+@pytest.fixture
+def served(monkeypatch):
+    """Replace uvicorn's serve loop with a stand-in that records what the
+    registry says while the daemon would be serving."""
+    import uvicorn
+
+    seen: dict = {"runs": 0}
+
+    def fake_run(self):
+        seen["runs"] += 1
+        seen["config"] = self.config
+        seen["live"] = registry.list_live()
+        self.started = True
+
+    monkeypatch.setattr(uvicorn.Server, "run", fake_run)
+    return seen
+
+
+def test_launcher_claims_the_socket_while_serving_and_releases_after(logdir, served):
     key = workspace_key(logdir)
-    sock = registry.socket_path(key)
-    monkeypatch.setenv("NEBO_REGISTER", "1")
-    monkeypatch.setenv("NEBO_SOCKET", str(sock))
-    with TestClient(create_daemon_app()):
-        entry = registry.lookup(key)
-        assert entry is not None
-        assert entry.socket == str(sock) and entry.port is None
-        assert entry.pid == os.getpid()
-        assert entry.workspace == normalize_workspace(logdir)
-        assert entry.name == f"proj-{key[:4]}"
-        assert entry.started_at > 0 and entry.version
+    sock = str(registry.socket_path(key))
+    assert launch.run_daemon(uds=sock) == 0
+    (entry,) = served["live"]
+    assert entry == Entry(
+        key=key, name=f"proj-{key[:4]}", workspace=normalize_workspace(logdir),
+        pid=os.getpid(), socket=sock,
+    )
+    assert served["config"].uds == sock
     assert registry.lookup(key) is None
     assert not (registry.daemons_dir() / f"{key}.json").exists()
 
 
-def test_registers_port_for_direct_mode(logdir, monkeypatch):
-    key = workspace_key(logdir)
-    monkeypatch.setenv("NEBO_REGISTER", "1")
-    monkeypatch.setenv("NEBO_DAEMON_PORT", "7999")
-    monkeypatch.setenv("NEBO_DAEMON_HOST", "0.0.0.0")
-    with TestClient(create_daemon_app()):
-        entry = registry.lookup(key)
-        assert entry.socket is None
-        assert (entry.port, entry.host) == (7999, "0.0.0.0")
-        assert entry.address == "http://localhost:7999"
+def test_launcher_claims_a_port_in_direct_mode(logdir, served):
+    assert launch.run_daemon(host="0.0.0.0", port=7999) == 0
+    (entry,) = served["live"]
+    assert entry.socket is None and (entry.port, entry.host) == (7999, "0.0.0.0")
+    assert entry.address == "http://localhost:7999"
+    assert (served["config"].host, served["config"].port) == ("0.0.0.0", 7999)
 
 
-def test_second_registration_leaves_live_socket(logdir, monkeypatch):
+def test_second_registration_leaves_live_socket(logdir, served, monkeypatch, capsys):
     """Binding a Unix socket unlinks whatever is at that path, so the loser
-    must fail in the lifespan — before uvicorn binds — and touch nothing."""
+    must fail on the claim — before it builds an app or serves — and touch
+    nothing."""
+    monkeypatch.setattr(registry, "_ACQUIRE_RETRY_S", 0.05)
+    monkeypatch.setattr(
+        "nebo.server.daemon.create_daemon_app",
+        lambda *a, **k: pytest.fail("the loser must not build the app"),
+    )
     key = workspace_key(logdir)
     sock = registry.socket_path(key)
     live = Registration.acquire(Entry(
@@ -93,16 +112,25 @@ def test_second_registration_leaves_live_socket(logdir, monkeypatch):
         pid=os.getpid(), socket=str(sock),
     ))
     sock.write_text("live daemon's socket")
-    monkeypatch.setenv("NEBO_REGISTER", "1")
-    monkeypatch.setenv("NEBO_SOCKET", str(sock))
     try:
-        with pytest.raises(DaemonRunningError):
-            with TestClient(create_daemon_app()):
-                pass
+        assert launch.run_daemon(uds=str(sock)) == launch.STARTUP_FAILURE
+        assert served["runs"] == 0
         assert sock.read_text() == "live daemon's socket"
         assert registry.lookup(key).name == "proj-live"
     finally:
         live.release()
+    assert "already serving this workspace" in capsys.readouterr().err
+
+
+def test_launcher_reports_an_app_startup_error_in_one_line(logdir, served, monkeypatch, capsys):
+    monkeypatch.setenv("NEBO_REMOTE", str(logdir / "remote"))
+    monkeypatch.setenv("NEBO_REMOTE_EPHEMERAL", "1")  # both at once: invalid
+    key = workspace_key(logdir)
+    status = launch.run_daemon(uds=str(registry.socket_path(key)))
+    err = capsys.readouterr().err
+    assert status == launch.STARTUP_FAILURE and served["runs"] == 0
+    assert "mutually exclusive" in err and "Traceback" not in err
+    assert registry.lookup(key) is None  # the claim did not outlive the failure
 
 
 @pytest.mark.parametrize(
@@ -111,7 +139,7 @@ def test_second_registration_leaves_live_socket(logdir, monkeypatch):
         (10.0, 0, 5.0, True),     # quiet past the timeout
         (5.0, 0, 5.0, True),      # exactly at the timeout
         (4.9, 0, 5.0, False),     # not yet
-        (999.0, 1, 5.0, False),   # an open tab or in-flight request keeps it alive
+        (999.0, 1, 5.0, False),   # something in flight (a tab, a long-poll)
         (999.0, 0, 0.0, False),   # 0 = disabled
     ],
 )
@@ -169,7 +197,7 @@ def test_inflight_request_blocks_idle_shutdown(monkeypatch):
     daemon that holds its lock but no longer accepts connections."""
     import threading
 
-    monkeypatch.setenv("NEBO_IDLE_TIMEOUT", "0.3")
+    monkeypatch.setenv("NEBO_IDLE_TIMEOUT", "0.1")
     state = DaemonState()
     stopped: list[float] = []
     state._shutdown = lambda: stopped.append(time.monotonic())
@@ -180,17 +208,17 @@ def test_inflight_request_blocks_idle_shutdown(monkeypatch):
         )
         started = time.monotonic()
         waiter = threading.Thread(
-            target=lambda: client.get("/runs/r1/alerts/wait", params={"timeout": 1.5})
+            target=lambda: client.get("/runs/r1/alerts/wait", params={"timeout": 0.6})
         )
         waiter.start()
-        time.sleep(1.0)  # > 3x the idle timeout, request still in flight
+        time.sleep(0.4)  # 4x the idle timeout, request still in flight
         assert stopped == [], "the daemon shut down under an in-flight request"
         waiter.join(timeout=5)
         deadline = time.monotonic() + 3
         while not stopped and time.monotonic() < deadline:
             time.sleep(0.02)
     assert stopped, "the daemon never shut down once the request finished"
-    assert stopped[0] - started >= 1.5
+    assert stopped[0] - started >= 0.6
 
 
 def test_activity_is_stamped_when_a_request_finishes():

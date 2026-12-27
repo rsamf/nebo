@@ -1056,13 +1056,12 @@ class TestGatewayIsNotADaemon:
         client = NetworkTransport(base_url="http://localhost:7861")
         assert client.connect() is False
         assert client._fatal is True
-        assert client._policy_exc is NotADaemonError
-        message = client._policy_error
+        assert isinstance(client._policy_error, NotADaemonError)
+        message = str(client._policy_error)
         assert "http://localhost:7861 is the nebo gateway, not a daemon" in message
         # The fix it names: files (the default), or a daemon with its own port.
         assert "nb.init()" in message and ".nebo files" in message
         assert "nebo serve --port" in message and 'uri="localhost:' in message
-        assert "daemon://" not in message
 
     def test_unknown_project_behind_the_gateway_names_the_running_ones(self, monkeypatch) -> None:
         from tests.conftest import gateway_refusal
@@ -1073,8 +1072,8 @@ class TestGatewayIsNotADaemon:
         )
         client = NetworkTransport(base_url="http://localhost:7861/p/gone-0000")
         assert client.connect() is False and client._fatal is True
-        assert "no running project" in client._policy_error
-        assert "alpha-aaaa, beta-bbbb" in client._policy_error
+        assert "no running project" in str(client._policy_error)
+        assert "alpha-aaaa, beta-bbbb" in str(client._policy_error)
 
     def test_an_ordinary_404_is_not_mistaken_for_the_gateway(self, monkeypatch) -> None:
         import io
@@ -1089,12 +1088,6 @@ class TestGatewayIsNotADaemon:
         client = NetworkTransport(base_url="http://localhost:7861")
         assert client.connect() is False
         assert not client._fatal and client._policy_error is None
-
-    def test_local_only_still_raises_its_own_error_type(self, monkeypatch) -> None:
-        from nebo.core.client import DaemonLocalOnlyError
-
-        client = NetworkTransport(base_url="http://localhost:19998")
-        assert client._policy_exc is DaemonLocalOnlyError
 
     def test_init_raises_not_a_daemon_error(self, monkeypatch) -> None:
         import nebo as nb
@@ -1111,12 +1104,3 @@ class TestGatewayIsNotADaemon:
         finally:
             SessionState.reset_singleton()
             nb._auto_init_done = False
-
-    def test_transport_has_no_unix_socket_path(self) -> None:
-        """Network mode is for a daemon reachable by URL. A local project is
-        logged by writing files the daemon watches — the SDK does not dial
-        daemon sockets."""
-        import nebo.core.client as core_client
-
-        assert not hasattr(NetworkTransport(base_url="http://x"), "_conn_socket")
-        assert "unixhttp" not in open(core_client.__file__).read()

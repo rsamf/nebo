@@ -299,19 +299,6 @@ class TestMCPDispatcher:
 
 
 class TestWorkspaceResolution:
-    @staticmethod
-    def _register(ws: str, sock: str):
-        import os
-
-        from nebo.core.registry import Entry, Registration
-        from nebo.server.workspace import project_name, workspace_key
-
-        key = workspace_key(ws)
-        return Registration.acquire(Entry(
-            key=key, name=project_name(ws, key), workspace=ws,
-            pid=os.getpid(), socket=sock,
-        ))
-
     @pytest.mark.asyncio
     async def test_mcp_bridge_resolves_per_call(self, tmp_path, monkeypatch):
         """The bridge is long-lived; a daemon that restarts (or starts late)
@@ -320,6 +307,7 @@ class TestWorkspaceResolution:
 
         from nebo.mcp.server import handle_tool_call
         from nebo.server.workspace import normalize_workspace
+        from tests.conftest import register_daemon
         from tests.unixserver import unix_http_server
 
         ws_dir = tmp_path / "proj" / ".nebo"
@@ -336,13 +324,13 @@ class TestWorkspaceResolution:
             return respond
 
         with unix_http_server(responder("first")) as (sock1, _):
-            reg = self._register(ws, sock1)
+            reg = register_daemon(ws, socket=sock1)
             result = await handle_tool_call("nebo_get_run_history", {})
             reg.release()
         assert result == {"runs": [{"id": "first"}]}
 
         with unix_http_server(responder("second")) as (sock2, _):
-            reg = self._register(ws, sock2)
+            reg = register_daemon(ws, socket=sock2)
             result = await handle_tool_call("nebo_get_run_history", {})
             reg.release()
         assert result == {"runs": [{"id": "second"}]}
@@ -374,13 +362,3 @@ class TestWorkspaceResolution:
         assert ws in result["error"]
         assert "unreachable at" not in result["error"]
         assert "nebo serve" in result["hint"] and "7861" not in result["hint"]
-
-    def test_stdio_bridge_defaults_to_no_fixed_url(self):
-        import inspect
-
-        from nebo.mcp.server import handle_tool_call, run_mcp_server
-        from nebo.mcp.stdio import run_stdio_bridge
-
-        assert inspect.signature(run_stdio_bridge).parameters["port"].default is None
-        assert inspect.signature(run_mcp_server).parameters["port"].default is None
-        assert inspect.signature(handle_tool_call).parameters["server_url"].default is None

@@ -89,15 +89,6 @@ def test_home_state_dir_is_not_a_workspace(_discovery_on):
     assert find_workspace(home) is None
 
 
-def test_daemons_dir_parent_is_not_a_workspace(tmp_path, monkeypatch):
-    state = tmp_path / "sandbox" / ".nebo"
-    (state / "daemons").mkdir(parents=True)
-    monkeypatch.setenv("NEBO_DAEMONS_DIR", str(state / "daemons"))
-    sub = tmp_path / "sandbox" / "work"
-    sub.mkdir()
-    assert find_workspace(sub) is None
-
-
 def test_no_discovery_env(tmp_path, monkeypatch):
     proj = _project(tmp_path, "proj")
     monkeypatch.setenv("NEBO_NO_DISCOVERY", "1")
@@ -127,26 +118,36 @@ def test_resolve_normalizes_hf():
     assert resolve_workspace("hf://buckets/acme/runs/") == "hf://buckets/acme/runs"
 
 
+def _suffix(workspace: str) -> str:
+    return workspace_key(workspace)[:4]
+
+
 def test_project_name_local():
-    assert project_name("/x/My Proj/.nebo", "abcd1234ef567890") == "my-proj-abcd"
+    ws = "/x/My Proj/.nebo"
+    assert project_name(ws) == f"my-proj-{_suffix(ws)}"
 
 
 def test_project_name_non_dotnebo_dir():
-    assert project_name("/data/runs", "0123456789abcdef") == "runs-0123"
+    assert project_name("/data/runs") == f"runs-{_suffix('/data/runs')}"
 
 
 def test_project_name_hf():
-    assert project_name("hf://buckets/acme/nebo-runs/sub", "fedc000000000000") == "nebo-runs-fedc"
+    ws = "hf://buckets/acme/nebo-runs/sub"
+    assert project_name(ws) == f"nebo-runs-{_suffix(ws)}"
 
 
 def test_project_name_empty_slug_falls_back():
-    assert project_name("/.nebo", "aaaa000000000000") == "nebo-aaaa"
-    assert project_name("/x/!!!/.nebo", "bbbb000000000000") == "nebo-bbbb"
+    assert project_name("/.nebo") == f"nebo-{_suffix('/.nebo')}"
+    assert project_name("/x/!!!/.nebo") == f"nebo-{_suffix('/x/!!!/.nebo')}"
 
 
 def test_project_name_is_capped():
-    name = project_name("/x/" + "a" * 80 + "/.nebo", "cccc000000000000")
-    assert name == "a" * 32 + "-cccc"
+    ws = "/x/" + "a" * 80 + "/.nebo"
+    assert project_name(ws) == "a" * 32 + f"-{_suffix(ws)}"
+
+
+def test_same_named_projects_get_different_names():
+    assert project_name("/a/proj/.nebo") != project_name("/b/proj/.nebo")
 
 
 def test_resolve_expands_tilde_in_what_the_user_typed(tmp_path, monkeypatch):

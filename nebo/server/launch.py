@@ -1,32 +1,45 @@
 """Run one daemon process — nebo's own entry point around uvicorn.
 
-``nebo serve`` used to hand the daemon to ``uvicorn.run`` (foreground) or
-``python -m uvicorn`` (background). Both end with::
+`nebo serve` starts every daemon through here (`python -m nebo.server.launch`
+in the background, `run_daemon()` in the foreground), and this is where a
+daemon claims its workspace in the registry.
 
-    finally:
-        if config.uds and os.path.exists(config.uds):
-            os.remove(config.uds)
+Two things only the process itself can get right:
 
-which runs on *every* exit path — including a daemon that failed to start
-because another daemon already serves the workspace. The loser never binds
-(the registry lock stops it in the lifespan), but it would still delete the
-winner's socket on its way out, leaving a live, locked, unreachable daemon.
+- **The claim comes before everything else.** A second daemon for a
+  workspace must lose before it touches the cache or binds: binding a Unix
+  socket unlinks whatever is at that path, so a loser that got that far would
+  delete the live daemon's socket.
+- **uvicorn must not own the socket path.** `uvicorn.run` and
+  `python -m uvicorn` end with ``finally: os.remove(config.uds)`` on *every*
+  exit path, including a failed start — again deleting the winner's socket.
+  `uvicorn.Server` is driven directly instead (it has no such cleanup), and
+  the socket is removed by `Registration.release()`, which only the process
+  holding the claim ever reaches. Don't route startup back through
+  `uvicorn.run`.
 
-So the socket path is nebo's to manage, not uvicorn's: ``uvicorn.Server``
-is driven directly (it has no such cleanup), and the socket is removed by
-``Registration.release()`` — which only the process that actually holds the
-workspace ever reaches. Don't route daemon startup back through
-``uvicorn.run``.
+The Docker image's bare ``uvicorn … --factory`` launch does not come through
+here and so registers nothing — a container has one daemon on a known port.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
+import signal
 import sys
 from typing import Optional
 
 # Matches uvicorn's own exit status for "the application failed to start".
 STARTUP_FAILURE = 3
+
+
+def _fail(error: Exception) -> int:
+    message = str(error)
+    if not message.startswith("nebo serve"):
+        message = f"nebo serve: {message}"
+    print(message, file=sys.stderr)
+    return STARTUP_FAILURE
 
 
 def run_daemon(
@@ -36,29 +49,61 @@ def run_daemon(
     port: Optional[int] = None,
     log_level: str = "info",
 ) -> int:
-    """Serve the daemon until it stops; return a process exit status."""
+    """Serve the workspace named by ``NEBO_LOGDIR`` on a Unix socket (``uds``)
+    or on TCP (``host``/``port``) until stopped; return an exit status."""
     import uvicorn
 
-    bind = {"uds": uds} if uds else {"host": host or "localhost", "port": port or 7861}
-    config = uvicorn.Config(
-        "nebo.server.daemon:create_daemon_app",
-        factory=True,
-        log_level=log_level,
-        **bind,
-    )
-    server = uvicorn.Server(config)
+    from nebo.core.registry import Entry, Registration, RegistryError
+    from nebo.server.workspace import normalize_workspace, project_name, workspace_key
+
+    registration = None
+    logdir = os.environ.get("NEBO_LOGDIR")
+    if logdir:
+        workspace = normalize_workspace(logdir)
+        try:
+            registration = Registration.acquire(Entry(
+                key=workspace_key(workspace),
+                name=project_name(workspace),
+                workspace=workspace,
+                pid=os.getpid(),
+                socket=uds,
+                port=None if uds else port,
+                host=None if uds else host,
+            ))
+        except RegistryError as e:
+            return _fail(e)
     try:
-        server.run()
-    except KeyboardInterrupt:
-        pass
-    return 0 if server.started else STARTUP_FAILURE
+        from nebo.server.daemon import create_daemon_app
+
+        try:
+            app = create_daemon_app()
+        except Exception as e:
+            return _fail(e)
+        bind = {"uds": uds} if uds else {"host": host, "port": port}
+        server = uvicorn.Server(uvicorn.Config(app, log_level=log_level, **bind))
+        # uvicorn shuts down gracefully on SIGTERM and then re-raises it with
+        # the previous handler restored. The default handler would kill the
+        # process right there, before `finally` can release the claim.
+        try:
+            signal.signal(signal.SIGTERM, lambda *_: None)
+        except ValueError:
+            pass  # not the main thread: nothing delivers signals here anyway
+        try:
+            server.run()
+        except KeyboardInterrupt:
+            pass
+        return 0 if server.started else STARTUP_FAILURE
+    finally:
+        if registration is not None:
+            registration.release()
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m nebo.server.launch")
-    parser.add_argument("--uds")
-    parser.add_argument("--host")
-    parser.add_argument("--port", type=int)
+    bind = parser.add_mutually_exclusive_group(required=True)
+    bind.add_argument("--uds")
+    bind.add_argument("--port", type=int)
+    parser.add_argument("--host", default="localhost")
     parser.add_argument("--log-level", default="info")
     args = parser.parse_args(argv)
     return run_daemon(

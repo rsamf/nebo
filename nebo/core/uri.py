@@ -6,6 +6,8 @@ import enum
 import re
 from typing import Optional
 
+from nebo.core.unixhttp import is_unix_url
+
 
 class Mode(enum.Enum):
     FILE = "file"
@@ -15,9 +17,19 @@ class Mode(enum.Enum):
 _URL_RE = re.compile(r"^(https?|wss?)://", re.IGNORECASE)
 _HOST_PORT_RE = re.compile(r"^[A-Za-z0-9._-]+:\d+(/.*)?$")
 _BUCKET_RE = re.compile(r"^hf://", re.IGNORECASE)
-_UNIX_RE = re.compile(r"^unix://", re.IGNORECASE)
 
 DEFAULT_FILE_URI = ".nebo/"
+
+# What to do when a network address turns out not to be a daemon the SDK can
+# log to. A local project needs no address at all: the SDK writes files and
+# the project's daemon watches them. Network mode is for a daemon reachable
+# by URL — elsewhere, or locally on a port of its own.
+USE_FILE_MODE_INSTEAD = (
+    "Log to a file instead — the default: nb.init() writes .nebo files that "
+    "the project's daemon picks up live. To push events over the network, "
+    "start a daemon on its own port with `nebo serve --port N --remote` and "
+    'use nb.init(uri="localhost:N").'
+)
 
 
 def resolve_uri(uri: Optional[str]) -> tuple[Mode, str]:
@@ -36,16 +48,13 @@ def resolve_uri(uri: Optional[str]) -> tuple[Mode, str]:
     """
     if not uri:
         return Mode.FILE, DEFAULT_FILE_URI
-    if _UNIX_RE.match(uri):
+    if is_unix_url(uri):
         # A socket daemon's address as `nebo status --json` prints it. The
         # SDK doesn't dial it — and falling through to file mode would
         # silently create a local directory literally named "unix:".
         raise ValueError(
             f"nebo.init(uri={uri!r}): the SDK does not log over a daemon's "
-            "Unix socket. Log to a file instead — the default; the project's "
-            "daemon picks .nebo files up live — or start a daemon on its own "
-            "port with `nebo serve --port N --remote` and use "
-            'uri="localhost:N".'
+            f"Unix socket. {USE_FILE_MODE_INSTEAD}"
         )
     if _URL_RE.match(uri):
         scheme = uri.split("://", 1)[0].lower()

@@ -246,21 +246,6 @@ def workspace_key(value: Optional[object]) -> str:
     return hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
 
 
-def _state_dirs() -> set[Path]:
-    """Directories named ``.nebo`` that are nebo's own state, not a workspace."""
-    dirs = {Path.home() / ".nebo"}
-    daemons = os.environ.get("NEBO_DAEMONS_DIR")
-    if daemons:
-        dirs.add(Path(daemons).parent)
-    resolved = set()
-    for d in dirs:
-        try:
-            resolved.add(d.resolve())
-        except OSError:
-            resolved.add(d)
-    return resolved
-
-
 def find_workspace(start: Optional[Path | str] = None) -> Optional[str]:
     """The workspace that owns ``start`` (default: the cwd), or ``None``.
 
@@ -277,11 +262,14 @@ def find_workspace(start: Optional[Path | str] = None) -> Optional[str]:
         here = Path(start if start is not None else Path.cwd()).resolve()
     except OSError:
         return None
-    skip = _state_dirs()
+    try:
+        own_state = (Path.home() / ".nebo").resolve()
+    except (OSError, RuntimeError):
+        own_state = None
     for directory in (here, *here.parents):
         candidate = directory / ".nebo"
         try:
-            if candidate.is_dir() and candidate.resolve() not in skip:
+            if candidate.is_dir() and candidate.resolve() != own_state:
                 return normalize_workspace(candidate)
         except OSError:
             continue
@@ -318,7 +306,8 @@ def served_workspace(workspace: str) -> tuple[str, Optional[Any]]:
     always wins: ``nebo serve --logdir /data/runs`` makes ``/data/runs`` the
     workspace whatever it contains.
 
-    Used by the CLI/MCP client for ``--workspace`` and ``NEBO_WORKSPACE``.
+    Used wherever a workspace arrives from a person: the CLI/MCP client's
+    ``--workspace`` / ``NEBO_WORKSPACE``, and ``nb.show()``.
     """
     from nebo.core import registry
 
@@ -335,7 +324,7 @@ def served_workspace(workspace: str) -> tuple[str, Optional[Any]]:
 _PROJECT_SLUG_MAX = 32
 
 
-def project_name(workspace: str, key: str) -> str:
+def project_name(workspace: str) -> str:
     """Human-readable, URL-safe project label: ``<slug>-<key[:4]>``.
 
     The key suffix is unconditional so a project's gateway URL never depends
@@ -350,7 +339,7 @@ def project_name(workspace: str, key: str) -> str:
         source = path.parent.name if path.name == ".nebo" else path.name
     slug = re.sub(r"[^a-z0-9]+", "-", source.lower()).strip("-")
     slug = slug[:_PROJECT_SLUG_MAX].strip("-") or "nebo"
-    return f"{slug}-{key[:4]}"
+    return f"{slug}-{workspace_key(workspace)[:4]}"
 
 
 # ---------------------------------------------------------------------------

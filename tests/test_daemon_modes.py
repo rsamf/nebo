@@ -237,13 +237,14 @@ def _fake_urlopen(mode):
 
 class TestSdkFailFast:
     def test_connect_local_mode_is_fatal(self, monkeypatch):
-        from nebo.core.client import NetworkTransport
+        from nebo.core.client import DaemonLocalOnlyError, NetworkTransport
 
         monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen("local"))
         t = NetworkTransport(base_url="http://localhost:7861")
         assert t.connect() is False
         assert t._fatal is True
-        assert t._policy_error and "local-only" in t._policy_error
+        assert isinstance(t._policy_error, DaemonLocalOnlyError)
+        assert "local-only" in str(t._policy_error)
 
     def test_connect_ephemeral_mode_ok(self, monkeypatch):
         from nebo.core.client import NetworkTransport

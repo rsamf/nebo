@@ -196,18 +196,6 @@ async def test_index_escapes_workspace_paths():
 
 
 @pytest.mark.asyncio
-async def test_identity_endpoint():
-    async with running_gateway() as gw, project("alpha-aaaa", KEY_A):
-        status, headers, body = parse(await roundtrip(gw.port, get("/_nebo/gateway")))
-    info = json.loads(body)
-    assert status == 200 and headers["content-type"] == "application/json"
-    assert info["nebo_gateway"] is True
-    assert info["pid"] == os.getpid()
-    assert info["projects"] == ["alpha-aaaa"]
-    assert info["version"]
-
-
-@pytest.mark.asyncio
 async def test_unknown_path_returns_404_hint():
     async with running_gateway() as gw:
         status, _, body = parse(await roundtrip(gw.port, get("/runs")))
@@ -399,9 +387,7 @@ async def test_unknown_project_returns_404_with_the_live_ones():
     async with running_gateway() as gw, project("alpha-aaaa", KEY_A):
         status, _, body = parse(await roundtrip(gw.port, get("/p/nope-0000/runs")))
     assert status == 404
-    assert json.loads(body) == {
-        "nebo_gateway": True, "error": "unknown_project", "projects": ["alpha-aaaa"],
-    }
+    assert json.loads(body) == {"error": "unknown_project", "projects": ["alpha-aaaa"]}
 
 
 @pytest.mark.asyncio
@@ -471,7 +457,8 @@ async def test_oversized_head_gets_431():
 
 
 @pytest.mark.asyncio
-async def test_second_gateway_cannot_take_lock():
+async def test_second_gateway_cannot_take_lock(monkeypatch):
+    monkeypatch.setattr(registry, "_ACQUIRE_RETRY_S", 0.05)
     async with running_gateway() as gw:
         assert registry.gateway_info() == {
             "pid": os.getpid(), "host": "127.0.0.1", "port": gw.port,
@@ -552,22 +539,27 @@ def test_gateway_module_stays_light():
 
 
 @pytest.mark.asyncio
-async def test_every_json_reply_identifies_the_gateway():
+async def test_own_replies_carry_the_gateway_header_and_relayed_ones_do_not():
     """The SDK and CLI tell "this is the gateway" from "the daemon said no"
-    by this marker, so every reply the gateway itself produces carries it."""
+    by this header, so everything the gateway answers itself carries it —
+    and nothing it merely relays does."""
+    marker = registry.GATEWAY_HEADER.lower()
     reg = Registration.acquire(Entry(
-        key=KEY_A, name="slow-aaaa", workspace="/w", pid=os.getpid(),
-        socket=str(registry.socket_path(KEY_A)),
+        key=KEY_B, name="slow-bbbb", workspace="/w", pid=os.getpid(),
+        socket=str(registry.socket_path(KEY_B)),
     ))
     try:
-        async with running_gateway() as gw:
-            replies = [
-                await roundtrip(gw.port, get("/health")),             # not routed
+        async with running_gateway() as gw, project("alpha-aaaa", KEY_A):
+            own = [
+                await roundtrip(gw.port, get("/")),                    # index
+                await roundtrip(gw.port, get("/health")),              # not routed
+                await roundtrip(gw.port, get("/p/alpha-aaaa")),        # redirect
                 await roundtrip(gw.port, get("/p/nope-0000/health")),  # no such project
-                await roundtrip(gw.port, get("/p/slow-aaaa/health")),  # daemon unreachable
-                await roundtrip(gw.port, get("/_nebo/gateway")),
+                await roundtrip(gw.port, get("/p/slow-bbbb/health")),  # daemon unreachable
             ]
+            relayed = await roundtrip(gw.port, get("/p/alpha-aaaa/health"))
     finally:
         reg.release()
-    assert [parse(r)[0] for r in replies] == [404, 404, 502, 200]
-    assert all(json.loads(parse(r)[2])["nebo_gateway"] is True for r in replies)
+    assert [parse(r)[0] for r in own] == [200, 404, 308, 404, 502]
+    assert all(parse(r)[1][marker] == "1" for r in own)
+    assert parse(relayed)[0] == 200 and marker not in parse(relayed)[1]

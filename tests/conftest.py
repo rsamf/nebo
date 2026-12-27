@@ -44,8 +44,7 @@ def _quiet_nebo(monkeypatch: pytest.MonkeyPatch, _daemons_root: Path) -> None:
     monkeypatch.setenv(
         "NEBO_DAEMONS_DIR", str(_daemons_root / str(next(_daemons_counter)))
     )
-    for var in ("NEBO_WORKSPACE", "NEBO_REGISTER", "NEBO_SOCKET",
-                "NEBO_IDLE_TIMEOUT", "NEBO_GATEWAY_PORT"):
+    for var in ("NEBO_WORKSPACE", "NEBO_IDLE_TIMEOUT", "NEBO_GATEWAY_PORT"):
         monkeypatch.delenv(var, raising=False)
 
 
@@ -125,18 +124,43 @@ def capturing_client():
         SessionState.reset_singleton()
 
 
+def register_daemon(workspace: str, *, socket=None, port=None, pid=None):
+    """Stand in for a daemon serving ``workspace``: claim it in the (per-test)
+    registry — on ``port`` if given, else on a Unix socket (``socket``, or
+    the registry's own path for it). Returns the `Registration`; call
+    ``.release()`` when done."""
+    import os
+
+    from nebo.core import registry
+    from nebo.server.workspace import project_name, workspace_key
+
+    key = workspace_key(workspace)
+    return registry.Registration.acquire(registry.Entry(
+        key=key,
+        name=project_name(workspace),
+        workspace=workspace,
+        pid=os.getpid() if pid is None else pid,
+        socket=None if port else str(socket or registry.socket_path(key)),
+        port=port,
+    ))
+
+
 def gateway_refusal(error: str = "not_found", **extra):
     """A `urllib.request.urlopen` stand-in that answers every request the
-    way the nebo gateway answers a path it doesn't route: an HTTP 404 whose
-    JSON body carries `nebo_gateway: true`."""
+    way the nebo gateway answers a path it doesn't route: an HTTP 404
+    carrying the gateway's identifying header."""
     import io
     import json
     import urllib.error
 
-    body = json.dumps({"nebo_gateway": True, "error": error, **extra}).encode()
+    from nebo.core.registry import GATEWAY_HEADER
+
+    body = json.dumps({"error": error, **extra}).encode()
 
     def _open(req, timeout=None):
         url = req if isinstance(req, str) else req.full_url
-        raise urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(body))
+        raise urllib.error.HTTPError(
+            url, 404, "Not Found", {GATEWAY_HEADER: "1"}, io.BytesIO(body)
+        )
 
     return _open

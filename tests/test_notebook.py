@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-import os
-
 import pytest
 
 import nebo as nb
 from nebo.core import registry
-from nebo.core.registry import Entry, GatewayLock, Registration
+from nebo.core.registry import GatewayLock
 from nebo.core.state import SessionState, get_state
 from nebo.core.uri import Mode
-from nebo.server.workspace import normalize_workspace, project_name, workspace_key
+from nebo.server.workspace import normalize_workspace, project_name
+from tests.conftest import register_daemon as _register
 
 
 def _reset() -> None:
@@ -22,15 +21,6 @@ def _workspace(tmp_path) -> str:
     d = tmp_path / "proj" / ".nebo"
     d.mkdir(parents=True, exist_ok=True)
     return normalize_workspace(d)
-
-
-def _register(ws: str, *, socket: bool = False, port: int | None = None) -> Registration:
-    """Stand in for a daemon serving `ws`."""
-    key = workspace_key(ws)
-    return Registration.acquire(Entry(
-        key=key, name=project_name(ws, key), workspace=ws, pid=os.getpid(),
-        socket=str(registry.socket_path(key)) if socket else None, port=port,
-    ))
 
 
 def _log_to(ws: str) -> None:
@@ -169,13 +159,13 @@ class TestWhereTheUiLives:
 
     def test_socket_daemon_is_embedded_through_the_gateway(self, tmp_path) -> None:
         ws = _workspace(tmp_path)
-        reg = _register(ws, socket=True)
+        reg = _register(ws)
         gateway = GatewayLock.acquire()
         gateway.publish("localhost", 17861)
         try:
             _log_to(ws)
             get_state()._active_run_id = "r1"
-            name = project_name(ws, workspace_key(ws))
+            name = project_name(ws)
             assert nb.show().url == f"http://localhost:17861/p/{name}/?run=r1"
         finally:
             gateway.release()
@@ -183,7 +173,7 @@ class TestWhereTheUiLives:
 
     def test_socket_daemon_without_a_gateway_says_how_to_get_one(self, tmp_path) -> None:
         ws = _workspace(tmp_path)
-        reg = _register(ws, socket=True)
+        reg = _register(ws)
         try:
             _log_to(ws)
             get_state()._active_run_id = "r1"
@@ -265,10 +255,6 @@ class TestWhereTheUiLives:
     def test_without_init_nebo_uri_is_honored(self, monkeypatch) -> None:
         monkeypatch.setenv("NEBO_URI", "https://me-runs.hf.space")
         assert nb.show(run="r9").url == "https://me-runs.hf.space/?run=r9"
-
-    def test_state_no_longer_carries_a_port(self) -> None:
-        assert not hasattr(get_state(), "port")
-
 
 def test_show_follows_a_real_file_run_after_chdir(tmp_path, monkeypatch) -> None:
     """End to end with the real FileTransport: nb.init() with the default

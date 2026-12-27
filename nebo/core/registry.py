@@ -39,7 +39,16 @@ MAX_SOCKET_PATH = 100
 # retries this long before concluding a real daemon holds it.
 _ACQUIRE_RETRY_S = 0.5
 _KEY_RE = re.compile(r"^[0-9a-f]{16}$")
+_LOOPBACK_HOSTS = {None, "", "localhost", "127.0.0.1", "0.0.0.0", "::", "::1"}
+_GATEWAY = "gateway"  # the gateway's claim stem, beside the daemons' keys
+
 DEFAULT_GATEWAY_PORT = 7861
+# Where the gateway mounts each project: http://<gateway>/p/<project>/…
+PROJECT_PREFIX = "/p/"
+# Set on every response the gateway itself generates (never on ones it
+# relays), so a client can tell "this is the gateway" from "the daemon said
+# no" without reading the body.
+GATEWAY_HEADER = "X-Nebo-Gateway"
 
 
 class RegistryError(RuntimeError):
@@ -57,6 +66,19 @@ class DaemonRunningError(RegistryError):
             detail = f" (pid {holder.pid}, {holder.workspace})"
         super().__init__(
             f"a nebo daemon is already serving this workspace{detail}"
+        )
+
+
+class GatewayRunningError(RegistryError):
+    """Another live gateway already fronts this registry directory."""
+
+    def __init__(self, info: Optional[dict] = None) -> None:
+        info = info or {}
+        where = f" on port {info['port']}" if info.get("port") else ""
+        pid = f" (pid {info['pid']})" if info.get("pid") else ""
+        super().__init__(
+            f"a nebo gateway is already running{where}{pid} — stop it with "
+            "`nebo gateway stop` to start one with different options"
         )
 
 
@@ -105,12 +127,112 @@ def socket_path(key: str) -> Path:
     return path
 
 
-def _lock_path(key: str) -> Path:
-    return daemons_dir() / f"{key}.lock"
+def _unlink(path: Path | str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
 
 
-def _entry_path(key: str) -> Path:
-    return daemons_dir() / f"{key}.json"
+# ── The claim: a held flock plus a description ───────────────────────────
+#
+# One mechanism for both kinds of process the registry knows — a daemon
+# (stem = its workspace key) and the gateway (stem = "gateway"):
+#
+#     <stem>.lock   exclusive flock, held for the claimant's whole life
+#     <stem>.json   what the claimant is, replaced atomically
+#
+# The lock is on its own file so that replacing the description can never
+# orphan it.
+
+
+class _ClaimHeld(Exception):
+    """A live process already holds this claim."""
+
+
+class _Claim:
+    def __init__(self, stem: str, lock_file: Any) -> None:
+        self._stem = stem
+        self._lock_file = lock_file
+
+    @classmethod
+    def acquire(cls, stem: str) -> "_Claim":
+        if fcntl is None:
+            return cls(stem, None)
+        lock_file = open(daemons_dir() / f"{stem}.lock", "a+")
+        deadline = time.monotonic() + _ACQUIRE_RETRY_S
+        while True:
+            try:
+                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return cls(stem, lock_file)
+            except OSError:
+                if time.monotonic() >= deadline:
+                    lock_file.close()
+                    raise _ClaimHeld(stem) from None
+                time.sleep(0.02)
+
+    def publish(self, description: dict) -> None:
+        path = daemons_dir() / f"{self._stem}.json"
+        tmp = path.with_suffix(f".json.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(description))
+        os.replace(tmp, path)
+
+    def release(self, *also_remove: str) -> None:
+        _unlink(daemons_dir() / f"{self._stem}.json")
+        for path in also_remove:
+            _unlink(path)
+        if self._lock_file is not None:
+            try:
+                fcntl.flock(self._lock_file, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            self._lock_file.close()
+            self._lock_file = None
+
+
+def _held(stem: str, *, sweep: tuple[str, ...] = ()) -> bool:
+    """True if a live process holds ``stem``'s claim.
+
+    ``sweep`` names files to remove when it does not — a dead claimant's
+    leftovers. They are removed while the probe's shared lock is still
+    held, so a process claiming the stem at that very moment cannot have
+    its fresh files deleted from under it.
+    """
+    if fcntl is None:
+        return False
+    directory = daemons_dir()
+    try:
+        f = open(directory / f"{stem}.lock", "r")
+    except OSError:
+        f = None  # never claimed: nothing can be holding it
+    try:
+        if f is not None:
+            try:
+                fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError:
+                return True
+        for name in sweep:
+            _unlink(directory / name)
+        return False
+    finally:
+        if f is not None:
+            f.close()  # closing drops the shared lock
+
+
+def _description(stem: str) -> Optional[dict]:
+    try:
+        data = json.loads((daemons_dir() / f"{stem}.json").read_text())
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+# ── Daemons ──────────────────────────────────────────────────────────────
+
+
+def display_host(host: Optional[str]) -> str:
+    """The host to put in a URL someone on this machine will open."""
+    return "localhost" if host in _LOOPBACK_HOSTS else str(host)
 
 
 @dataclass
@@ -124,11 +246,6 @@ class Entry:
     socket: Optional[str] = None
     port: Optional[int] = None
     host: Optional[str] = None
-    started_at: float = 0.0
-    version: str = ""
-
-    def to_json(self) -> dict[str, Any]:
-        return asdict(self)
 
     @classmethod
     def from_json(cls, data: Any) -> Optional["Entry"]:
@@ -150,170 +267,97 @@ class Entry:
             from nebo.core.unixhttp import unix_url
 
             return unix_url(self.socket)
-        host = "localhost" if self.host in _LOOPBACK_HOSTS else self.host
-        return f"http://{host}:{self.port}"
+        return f"http://{display_host(self.host)}:{self.port}"
 
     @property
     def ui_url(self) -> str:
         """Where a browser opens this project: under the gateway for a
         socket daemon (browsers can't dial a Unix socket), directly for a
         TCP one."""
-        if self.socket:
-            return f"http://localhost:{gateway_port()}/p/{self.name}/"
-        return self.address + "/"
+        return project_ui_url(self.name) if self.socket else self.address + "/"
 
 
-def _read_entry(key: str) -> Optional[Entry]:
+def health_key(base_url: str, timeout: float = 1.0) -> Optional[str]:
+    """The ``workspace_key`` the daemon at ``base_url`` reports on /health,
+    or ``None`` if nothing answers there as a nebo daemon. This is how a
+    daemon's identity is checked when an address is all there is to go on."""
+    from nebo.core.unixhttp import urlopen
+
     try:
-        return Entry.from_json(json.loads(_entry_path(key).read_text()))
-    except (OSError, ValueError):
-        return None
-
-
-def _unlink(path: Path | str) -> None:
-    try:
-        os.unlink(path)
-    except OSError:
-        pass
-
-
-def _answers_as(entry: Entry) -> bool:
-    """Liveness where there is no flock (Windows): the daemon at the entry's
-    address answers /health *as this workspace*.
-
-    Not a pid check on purpose. A crashed daemon leaves its JSON behind and
-    pids are recycled, so "the pid exists" proves nothing — and on Windows
-    ``os.kill(pid, 0)`` is not a probe at all: signal 0 is ``CTRL_C_EVENT``.
-    Only TCP daemons exist without flock (socket mode needs it), so this is
-    one loopback request.
-    """
-    import urllib.request
-
-    if not entry.port:
-        return False
-    try:
-        with urllib.request.urlopen(f"{entry.address}/health", timeout=1.0) as resp:
+        with urlopen(f"{base_url}/health", timeout=timeout) as resp:
             body = json.loads(resp.read().decode("utf-8"))
     except Exception:
-        return False
-    return isinstance(body, dict) and body.get("workspace_key") == entry.key
+        return None
+    return body.get("workspace_key") if isinstance(body, dict) else None
 
 
 class Registration:
     """A daemon's claim on its workspace, held until :meth:`release`."""
 
-    def __init__(self, entry: Entry, lock_file: Any) -> None:
+    def __init__(self, entry: Entry, claim: _Claim) -> None:
         self.entry = entry
-        self._lock_file = lock_file
+        self._claim = claim
 
     @classmethod
     def acquire(cls, entry: Entry) -> "Registration":
-        """Take the workspace's lock and publish ``entry``.
+        """Claim the workspace and publish ``entry``.
 
         Must run before the daemon binds its socket: binding a Unix socket
         unlinks whatever file is already at that path, so the loser of a
         race would otherwise delete the live daemon's socket.
         """
-        key = entry.key
-        lock_file = None
-        if fcntl is not None:
-            lock_file = open(_lock_path(key), "a+")
-            deadline = time.monotonic() + _ACQUIRE_RETRY_S
-            while True:
-                try:
-                    fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        lock_file.close()
-                        raise DaemonRunningError(key, _read_entry(key)) from None
-                    time.sleep(0.02)
-        else:
-            holder = lookup(key)
+        if fcntl is None:
+            holder = lookup(entry.key)
             if holder is not None and holder.pid != entry.pid:
-                raise DaemonRunningError(key, holder)
-
-        # Atomic replace: a reader never sees a half-written entry. The lock
-        # lives on a separate file precisely so this rename can't orphan it.
-        tmp = _entry_path(key).with_suffix(f".json.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(entry.to_json()))
-        os.replace(tmp, _entry_path(key))
-        return cls(entry, lock_file)
+                raise DaemonRunningError(entry.key, holder)
+        try:
+            claim = _Claim.acquire(entry.key)
+        except _ClaimHeld:
+            raise DaemonRunningError(entry.key, lookup(entry.key)) from None
+        claim.publish(asdict(entry))
+        return cls(entry, claim)
 
     def release(self) -> None:
-        _unlink(_entry_path(self.entry.key))
-        if self.entry.socket:
-            _unlink(self.entry.socket)
-        if self._lock_file is not None:
-            try:
-                fcntl.flock(self._lock_file, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            self._lock_file.close()
-            self._lock_file = None
+        self._claim.release(*([self.entry.socket] if self.entry.socket else []))
 
 
-def _lock_is_held(key: str, *, sweep: bool = False) -> bool:
-    """True if a live process holds ``key``'s lock.
-
-    With ``sweep``, a dead daemon's leftover ``.json``/``.sock`` are removed
-    while the shared lock is still held, so a daemon starting at the same
-    moment cannot have its fresh entry deleted from under it.
-    """
-    try:
-        f = open(_lock_path(key), "r")
-    except OSError:
-        return False
-    try:
-        try:
-            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except OSError:
-            return True
-        if sweep:
-            _unlink(_entry_path(key))
-            _unlink(daemons_dir() / f"{key}.sock")
-        fcntl.flock(f, fcntl.LOCK_UN)
-        return False
-    finally:
-        f.close()
-
-
-def lookup(key: str) -> Optional[Entry]:
-    """The live daemon for ``key``, or ``None``."""
+def lookup(key: str, *, sweep: bool = False) -> Optional[Entry]:
+    """The live daemon for ``key``, or ``None``. With ``sweep``, a dead
+    daemon's leftover entry and socket are removed on the way."""
+    entry = Entry.from_json(_description(key))
     if fcntl is None:
-        entry = _read_entry(key)
-        return entry if entry is not None and _answers_as(entry) else None
-    if not _lock_is_held(key):
-        return None
-    return _read_entry(key)
+        # No lock to consult (Windows, direct mode only): live means the
+        # entry's port answers /health *as this workspace*. Never a pid check
+        # — a crashed daemon leaves its entry behind, pids are recycled, and
+        # there `os.kill(pid, 0)` is CTRL_C_EVENT, not a probe.
+        live = entry is not None and bool(entry.port) and health_key(entry.address) == key
+        return entry if live else None
+    stale = (f"{key}.json", f"{key}.sock") if sweep else ()
+    return entry if _held(key, sweep=stale) else None
 
 
 def list_live() -> list[Entry]:
-    """Every live daemon, sorted by project name. Sweeps dead daemons' files."""
-    directory = daemons_dir()
-    keys = set()
-    for path in directory.iterdir():
-        if path.suffix in (".lock", ".json", ".sock") and _KEY_RE.match(path.stem):
-            keys.add(path.stem)
-    live = []
-    for key in keys:
-        if fcntl is None:
-            entry = lookup(key)
-        else:
-            entry = _read_entry(key) if _lock_is_held(key, sweep=True) else None
-        if entry is not None:
-            live.append(entry)
+    """Every live daemon, sorted by project name. Sweeps dead daemons' files.
+
+    Keys come from ``.json``/``.sock`` only: a ``.lock`` is left behind by
+    every workspace ever served, and one with neither can describe no daemon
+    and has nothing to sweep.
+    """
+    keys = {
+        path.stem for path in daemons_dir().iterdir()
+        if path.suffix in (".json", ".sock") and _KEY_RE.match(path.stem)
+    }
+    live = [entry for key in keys if (entry := lookup(key, sweep=True)) is not None]
     return sorted(live, key=lambda e: (e.name, e.key))
 
 
-def find_by_name(name: str) -> Optional[Entry]:
-    for entry in list_live():
-        if entry.name == name:
-            return entry
-    return None
+# ── The browser gateway ──────────────────────────────────────────────────
 
 
-# ── The browser gateway's own claim ──────────────────────────────────────
+def gateway_info() -> Optional[dict]:
+    """``{pid, host, port}`` of the live gateway, or ``None`` — also while
+    one is still starting and has not bound its port yet."""
+    return _description(_GATEWAY) if _held(_GATEWAY) else None
 
 
 def gateway_port() -> int:
@@ -323,104 +367,38 @@ def gateway_port() -> int:
     URLs nebo prints stay right when someone started it on another port.
     """
     info = gateway_info()
-    if info and info.get("port"):
+    if info:
         return int(info["port"])
     return int(os.environ.get("NEBO_GATEWAY_PORT") or DEFAULT_GATEWAY_PORT)
 
 
-class GatewayRunningError(RegistryError):
-    """Another live gateway already fronts this registry directory."""
-
-    def __init__(self, info: dict) -> None:
-        self.info = info
-        where = f" on port {info['port']}" if info.get("port") else ""
-        pid = f" (pid {info['pid']})" if info.get("pid") else ""
-        super().__init__(f"a nebo gateway is already running{where}{pid}")
+def gateway_url() -> Optional[str]:
+    """Base URL of the running gateway, or ``None`` if there is none."""
+    info = gateway_info()
+    return f"http://localhost:{info['port']}" if info else None
 
 
-def _gateway_lock_path() -> Path:
-    return daemons_dir() / "gateway.lock"
-
-
-def gateway_info() -> Optional[dict]:
-    """``{pid, host, port}`` of the live gateway, or ``None``.
-
-    Same contract as the daemon entries: the held flock is the liveness
-    signal, the file's contents only describe the holder.
-    """
-    if fcntl is None:
-        return None
-    try:
-        f = open(_gateway_lock_path(), "r")
-    except OSError:
-        return None
-    try:
-        try:
-            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except OSError:
-            try:
-                info = json.loads(f.read() or "{}")
-            except ValueError:
-                info = {}
-            return info if isinstance(info, dict) else {}
-        fcntl.flock(f, fcntl.LOCK_UN)
-        return None
-    finally:
-        f.close()
+def project_ui_url(name: str) -> str:
+    """Where the gateway serves project ``name``'s UI."""
+    return f"http://localhost:{gateway_port()}{PROJECT_PREFIX}{name}/"
 
 
 class GatewayLock:
     """The gateway's single-owner claim. ``publish`` records its address
     once the listening socket is actually bound."""
 
-    def __init__(self) -> None:
-        self._file: Any = None
+    def __init__(self, claim: _Claim) -> None:
+        self._claim = claim
 
     @classmethod
     def acquire(cls) -> "GatewayLock":
-        lock = cls()
-        if fcntl is None:
-            return lock
-        f = open(_gateway_lock_path(), "a+")
-        deadline = time.monotonic() + _ACQUIRE_RETRY_S
-        while True:
-            try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError:
-                if time.monotonic() >= deadline:
-                    f.seek(0)
-                    try:
-                        info = json.loads(f.read() or "{}")
-                    except ValueError:
-                        info = {}
-                    f.close()
-                    raise GatewayRunningError(info if isinstance(info, dict) else {}) from None
-                time.sleep(0.02)
-        f.seek(0)
-        f.truncate()
-        f.flush()
-        lock._file = f
-        return lock
+        try:
+            return cls(_Claim.acquire(_GATEWAY))
+        except _ClaimHeld:
+            raise GatewayRunningError(_description(_GATEWAY)) from None
 
     def publish(self, host: str, port: int) -> None:
-        if self._file is None:
-            return
-        self._file.seek(0)
-        self._file.truncate()
-        json.dump({"pid": os.getpid(), "host": host, "port": port}, self._file)
-        self._file.flush()
+        self._claim.publish({"pid": os.getpid(), "host": host, "port": port})
 
     def release(self) -> None:
-        if self._file is None:
-            return
-        try:
-            self._file.seek(0)
-            self._file.truncate()
-            self._file.flush()
-            fcntl.flock(self._file, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        self._file.close()
-        self._file = None
-_LOOPBACK_HOSTS = {None, "", "localhost", "127.0.0.1", "0.0.0.0", "::", "::1"}
+        self._claim.release()

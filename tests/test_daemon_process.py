@@ -25,18 +25,12 @@ pytest.importorskip("fcntl")
 
 
 def _spawn(logdir: str, sock: str) -> subprocess.Popen:
-    env = {
-        **os.environ,
-        "NEBO_LOGDIR": logdir,
-        "NEBO_REGISTER": "1",
-        "NEBO_SOCKET": sock,
-        "NEBO_NO_CACHE": "1",
-    }
+    env = {**os.environ, "NEBO_LOGDIR": logdir, "NEBO_NO_CACHE": "1"}
     for var in ("NEBO_CACHE_PATH", "NEBO_REMOTE", "NEBO_REMOTE_EPHEMERAL",
-                "NEBO_NO_LOCAL", "NEBO_API_TOKEN", "NEBO_DAEMON_PORT"):
+                "NEBO_NO_LOCAL", "NEBO_API_TOKEN"):
         env.pop(var, None)
     return subprocess.Popen(
-        _daemon_command(["--uds", sock], log_level="warning"),
+        _daemon_command({"uds": sock}, log_level="warning"),
         env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
 
@@ -93,8 +87,7 @@ def test_clean_shutdown_removes_socket_and_entry(workspace):
     try:
         assert _wait_until(lambda: _answers(sock))
         proc.send_signal(signal.SIGTERM)
-        # uvicorn shuts down gracefully, then re-raises the signal it caught.
-        assert proc.wait(timeout=10) in (0, -signal.SIGTERM)
+        assert proc.wait(timeout=10) == 0  # a clean exit, not death by signal
         assert not Path(sock).exists()
         assert registry.lookup(workspace_key(ws)) is None
     finally:

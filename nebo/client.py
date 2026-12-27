@@ -21,7 +21,6 @@ daemon may be listening.
 from __future__ import annotations
 
 import base64
-import io
 import json
 import os
 import re
@@ -32,7 +31,8 @@ import urllib.request
 from typing import Any, Optional
 
 
-from nebo.core.client import NotADaemonError, _running_projects, gateway_reply
+from nebo.core import registry
+from nebo.core.client import NotADaemonError, gateway_refusal
 from nebo.core.unixhttp import is_unix_url, urlopen as _urlopen
 
 DEFAULT_PORT = 7861
@@ -50,81 +50,41 @@ class NoDaemonError(RuntimeError):
         )
 
 
-def _default_port_serves(key: str) -> bool:
-    """Whether the daemon on the default port (if any) serves workspace ``key``.
-
-    A daemon started outside the registry — the Docker image's bare uvicorn
-    launch, an older nebo — is still reachable this way, but only once its
-    own /health confirms it is the right one.
-    """
-    try:
-        with _urlopen(f"{_DEFAULT_URL}/health", timeout=1.0) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-    except Exception:
-        return False
-    return isinstance(body, dict) and body.get("workspace_key") == key
-
-
-def find_daemon(workspace: str) -> tuple[str, Any]:
-    """``(workspace, live registry entry or None)`` for what the user named —
-    a ``.nebo`` directory or the project directory holding one. See
-    `nebo.server.workspace.served_workspace`."""
-    from nebo.server.workspace import served_workspace
-
-    return served_workspace(workspace)
-
-
 def _workspace_url(workspace: str) -> str:
-    from nebo.server.workspace import workspace_key
+    from nebo.server.workspace import served_workspace, workspace_key
 
-    workspace, entry = find_daemon(workspace)
+    workspace, entry = served_workspace(workspace)
     if entry is not None:
         return entry.address
-    if _default_port_serves(workspace_key(workspace)):
+    # A daemon started outside the registry (the Docker image's bare uvicorn
+    # launch) is still reachable on the default port — but only once its own
+    # /health confirms it serves this workspace.
+    if registry.health_key(_DEFAULT_URL) == workspace_key(workspace):
         return _DEFAULT_URL
     raise NoDaemonError(workspace)
 
 
-def _gateway_message(url: str, reply: dict) -> str:
-    parts = urllib.parse.urlsplit(url)
-    base = f"{parts.scheme}://{parts.netloc}"
-    if reply.get("error") == "unknown_project":
-        return (
-            f"the nebo gateway at {base} has no running project by that name "
-            f"(running: {_running_projects(reply)}).\n"
-            "  Start it with `nebo serve` in that project, or run `nebo "
-            "projects` to see what is running."
-        )
-    return (
-        f"{base} is the nebo gateway, not a daemon — no project was selected.\n"
-        "  Run this from inside a project (a directory with .nebo/), pass "
-        "--workspace PATH,\n"
-        "  or run `nebo projects` to see what is running."
-    )
+_NO_PROJECT_ADVICE = (
+    "\n  Run this from inside a project (a directory with .nebo/), pass "
+    "--workspace PATH,\n  or run `nebo projects` to see what is running."
+)
 
 
 def _open(req: urllib.request.Request, timeout: float):
     """`urlopen` for a daemon request, with one translation: a reply from the
-    gateway itself becomes `NotADaemonError`.
-
-    Outside any project the default address is port 7861 — the gateway —
-    whose 404 would otherwise surface as "daemon returned HTTP 404" plus raw
-    JSON. Every other HTTP error passes through with its body intact (it was
-    read to look for the marker, so it is re-wrapped).
-    """
+    gateway itself becomes `NotADaemonError`. Outside any project the default
+    address is port 7861 — the gateway — whose 404 would otherwise surface as
+    "daemon returned HTTP 404" plus raw JSON."""
     try:
         return _urlopen(req, timeout=timeout)
     except urllib.error.HTTPError as e:
-        try:
-            body = e.read()
-        except Exception:
-            body = b""
-        reply = gateway_reply(body)
-        if reply is not None:
-            raise NotADaemonError(_gateway_message(req.full_url, reply)) from None
-        raise urllib.error.HTTPError(
-            e.url, e.code, e.msg, e.hdrs, io.BytesIO(body)
-        ) from None
+        parts = urllib.parse.urlsplit(req.full_url)
+        refusal = gateway_refusal(
+            e, f"{parts.scheme}://{parts.netloc}", _NO_PROJECT_ADVICE
+        )
+        if refusal is not None:
+            raise refusal from None
+        raise
 
 
 def _resolve_url(
@@ -137,10 +97,10 @@ def _resolve_url(
         return url
     if port is not None:
         return f"http://localhost:{port}"
-    if workspace:
-        from nebo.server.workspace import normalize_workspace
+    from nebo.server.workspace import resolve_workspace
 
-        return _workspace_url(normalize_workspace(workspace))
+    if workspace:
+        return _workspace_url(resolve_workspace(workspace))
     # Then the environment, same order.
     env_url = os.environ.get("NEBO_CLI_URL")
     if env_url:
@@ -149,8 +109,6 @@ def _resolve_url(
     if env_port:
         return f"http://localhost:{int(env_port)}"
     # Then the workspace named by NEBO_WORKSPACE or owning the cwd.
-    from nebo.server.workspace import resolve_workspace
-
     resolved = resolve_workspace()
     if resolved is not None:
         return _workspace_url(resolved)
@@ -226,11 +184,7 @@ def daemon_info(
     project = health.get("project")
     if is_unix_url(address):
         # A browser can't dial a Unix socket; the gateway fronts it.
-        from nebo.core.registry import gateway_port
-
-        ui_url = (
-            f"http://localhost:{gateway_port()}/p/{project}/" if project else None
-        )
+        ui_url = registry.project_ui_url(project) if project else None
     else:
         ui_url = address.rstrip("/") + "/"
     return {

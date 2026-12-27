@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import os
-import shutil
 import signal
 import stat
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -30,19 +28,16 @@ KEY2 = "fedcba9876543210"
 
 
 @pytest.fixture
-def daemons(monkeypatch):
-    # pytest's tmp_path is too long for a sun_path; sockets need a short dir.
-    d = Path(tempfile.mkdtemp(prefix="nb", dir="/tmp")) / "daemons"
-    monkeypatch.setenv("NEBO_DAEMONS_DIR", str(d))
-    yield d
-    shutil.rmtree(d.parent, ignore_errors=True)
+def daemons() -> Path:
+    """This test's registry directory (conftest points NEBO_DAEMONS_DIR at a
+    fresh short path per test); not yet created."""
+    return Path(os.environ["NEBO_DAEMONS_DIR"])
 
 
 def _entry(key=KEY, name="proj-0123", **kw) -> Entry:
     base = dict(
         key=key, name=name, workspace=f"/w/{name}/.nebo", pid=os.getpid(),
         socket=str(registry.socket_path(key)), port=None, host=None,
-        started_at=123.0, version="9.9.9",
     )
     base.update(kw)
     return Entry(**base)
@@ -104,11 +99,12 @@ def test_lookup_unknown_key_is_none(daemons):
     assert registry.lookup(KEY) is None
 
 
-def test_second_acquire_raises_with_holder(daemons):
+def test_second_acquire_raises_with_holder(daemons, monkeypatch):
+    monkeypatch.setattr(registry, "_ACQUIRE_RETRY_S", 0.05)
     reg = Registration.acquire(_entry())
     try:
         with pytest.raises(DaemonRunningError) as exc:
-            Registration.acquire(_entry(pid=1, started_at=999.0))
+            Registration.acquire(_entry(pid=1))
         assert exc.value.holder == _entry()
         # The loser must not have clobbered the winner's entry.
         assert registry.lookup(KEY) == _entry()
@@ -128,9 +124,9 @@ def test_lookup_none_after_release(daemons):
 
 def test_reacquire_after_release(daemons):
     Registration.acquire(_entry()).release()
-    reg = Registration.acquire(_entry(started_at=5.0))
+    reg = Registration.acquire(_entry(name="again-0123"))
     try:
-        assert registry.lookup(KEY).started_at == 5.0
+        assert registry.lookup(KEY).name == "again-0123"
     finally:
         reg.release()
 
@@ -148,25 +144,54 @@ def test_stale_files_without_lock_are_not_live_and_get_swept(daemons):
     assert not (daemons / f"{KEY}.sock").exists()
 
 
-def test_list_live_and_find_by_name(daemons):
+def test_list_live_is_sorted_by_name(daemons):
     a = Registration.acquire(_entry(KEY, "alpha-0123"))
     b = Registration.acquire(_entry(KEY2, "beta-fedc"))
     try:
         assert [e.name for e in registry.list_live()] == ["alpha-0123", "beta-fedc"]
-        assert registry.find_by_name("beta-fedc").key == KEY2
-        assert registry.find_by_name("nope") is None
     finally:
         a.release()
         b.release()
 
 
-def test_list_live_ignores_foreign_lock_files(daemons):
+def test_list_live_ignores_files_that_are_not_daemon_entries(daemons):
+    """The gateway's own claim lives beside the daemons', and a workspace
+    that was once served leaves its inert .lock behind."""
     registry.daemons_dir()
-    (daemons / "gateway.lock").write_text('{"pid": 1}')
-    (daemons / "notes.json").write_text("{}")
+    (daemons / "gateway.lock").write_text("")
+    (daemons / "gateway.json").write_text('{"pid": 1, "port": 7861}')
+    (daemons / f"{KEY}.lock").write_text("")
     assert registry.list_live() == []
-    assert (daemons / "gateway.lock").exists()
-    assert (daemons / "notes.json").exists()
+    assert (daemons / "gateway.json").exists()
+    assert (daemons / f"{KEY}.lock").exists()
+
+
+def test_stale_entry_with_no_lock_file_is_swept(daemons):
+    registry.daemons_dir()
+    (daemons / f"{KEY}.json").write_text(
+        '{"key": "%s", "name": "x", "workspace": "/w", "pid": 1}' % KEY
+    )
+    assert registry.list_live() == []
+    assert not (daemons / f"{KEY}.json").exists()
+
+
+def test_gateway_claim_roundtrip(daemons):
+    assert registry.gateway_info() is None and registry.gateway_url() is None
+    lock = registry.GatewayLock.acquire()
+    try:
+        # Claimed but not yet bound: there is no address to hand out.
+        assert registry.gateway_info() is None
+        lock.publish("localhost", 9100)
+        assert registry.gateway_info() == {"pid": os.getpid(), "host": "localhost", "port": 9100}
+        assert registry.gateway_url() == "http://localhost:9100"
+        assert registry.gateway_port() == 9100
+        assert registry.project_ui_url("proj-0123") == "http://localhost:9100/p/proj-0123/"
+        with pytest.raises(registry.GatewayRunningError, match="9100"):
+            registry.GatewayLock.acquire()
+    finally:
+        lock.release()
+    assert registry.gateway_info() is None
+    assert not (daemons / "gateway.json").exists()
 
 
 def test_lock_released_on_process_death(daemons):
@@ -181,7 +206,6 @@ def test_lock_released_on_process_death(daemons):
     )
     proc = subprocess.Popen(
         [sys.executable, "-c", code], stdout=subprocess.PIPE, text=True,
-        env={**os.environ, "NEBO_DAEMONS_DIR": str(daemons)},
     )
     try:
         assert proc.stdout.readline().strip() == "held"

@@ -11,10 +11,4 @@
  * copied embed links) must go through `BASE_PATH`; a root-relative `/runs`
  * would land on the gateway itself, which serves no API.
  */
-export function detectBasePath(pathname: string): string {
-  const match = /^\/p\/[^/]+/.exec(pathname)
-  return match ? match[0] : ''
-}
-
-export const BASE_PATH: string =
-  typeof window === 'undefined' ? '' : detectBasePath(window.location.pathname)
+export const BASE_PATH: string = /^\/p\/[^/]+/.exec(window.location.pathname)?.[0] ?? ''

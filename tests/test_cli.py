@@ -969,8 +969,11 @@ def fake_launch(monkeypatch, serve_env):
 
     monkeypatch.setattr("nebo.server.launch.run_daemon", fake_run)
     monkeypatch.setattr("nebo.server.gateway.ensure_gateway", fake_ensure)
-    monkeypatch.setattr("nebo.server.gateway._port_in_use", lambda port: False)
+    monkeypatch.setattr("nebo.server.gateway.port_in_use", lambda port: False)
     return calls
+
+
+from tests.conftest import register_daemon
 
 
 def _ws(tmp_path) -> str:
@@ -984,11 +987,10 @@ def _ws(tmp_path) -> str:
 def _names(ws: str) -> tuple[str, str]:
     from nebo.server.workspace import project_name, workspace_key
 
-    key = workspace_key(ws)
-    return key, project_name(ws, key)
+    return workspace_key(ws), project_name(ws)
 
 
-def test_serve_socket_mode_env_and_uds(tmp_path, fake_launch):
+def test_serve_socket_mode_binds_the_workspaces_socket(tmp_path, fake_launch):
     from nebo.core import registry
 
     ws = _ws(tmp_path)
@@ -997,10 +999,7 @@ def test_serve_socket_mode_env_and_uds(tmp_path, fake_launch):
     run = fake_launch["uvicorn"][0]
     assert run["uds"] == str(registry.socket_path(key))
     assert "host" not in run and "port" not in run
-    assert os.environ["NEBO_REGISTER"] == "1"
-    assert os.environ["NEBO_SOCKET"] == str(registry.socket_path(key))
     assert os.environ["NEBO_LOGDIR"] == ws
-    assert "NEBO_DAEMON_PORT" not in os.environ
     assert fake_launch["gateway"] == [None]
     assert f"http://localhost:7861/p/{name}/" in out
 
@@ -1011,10 +1010,6 @@ def test_serve_port_flag_selects_direct_mode(tmp_path, fake_launch):
     run = fake_launch["uvicorn"][0]
     assert (run["host"], run["port"]) == ("localhost", 7999)
     assert "uds" not in run
-    assert os.environ["NEBO_REGISTER"] == "1"
-    assert os.environ["NEBO_DAEMON_PORT"] == "7999"
-    assert os.environ["NEBO_DAEMON_HOST"] == "localhost"
-    assert "NEBO_SOCKET" not in os.environ
     assert fake_launch["gateway"] == []  # a direct daemon serves its own UI
     assert "http://localhost:7999/" in out
 
@@ -1027,7 +1022,7 @@ def test_serve_host_flag_selects_direct_mode(tmp_path, fake_launch):
 
 
 def test_serve_direct_mode_reports_a_taken_port(tmp_path, fake_launch, monkeypatch):
-    monkeypatch.setattr("nebo.server.gateway._port_in_use", lambda port: True)
+    monkeypatch.setattr("nebo.server.gateway.port_in_use", lambda port: True)
     code, err = _run_cli_with_stderr(
         ["serve", "--logdir", _ws(tmp_path), "--no-cache", "--port", "7999"]
     )
@@ -1261,10 +1256,12 @@ def test_daemon_command_never_goes_through_uvicorns_entry_point():
     exit, including a failed start — see nebo/server/launch.py."""
     from nebo.cli import _daemon_command
 
-    cmd = _daemon_command(["--uds", "/tmp/x.sock"], log_level="warning")
+    cmd = _daemon_command({"uds": "/tmp/x.sock"}, log_level="warning")
     assert cmd[1:3] == ["-m", "nebo.server.launch"]
     assert "uvicorn" not in " ".join(cmd)
     assert cmd[3:] == ["--uds", "/tmp/x.sock", "--log-level", "warning"]
+    direct = _daemon_command({"host": "0.0.0.0", "port": 7999}, log_level="info")
+    assert direct[3:] == ["--host", "0.0.0.0", "--port", "7999", "--log-level", "info"]
 
 
 def test_serve_exits_nonzero_when_the_daemon_fails_to_start(tmp_path, fake_launch, monkeypatch):
@@ -1425,22 +1422,11 @@ def test_stop_accepts_the_project_directory(tmp_path):
             proc.kill()
 
 
-def _serve_holder(ws: str):
-    from nebo.core import registry
-    from nebo.core.registry import Entry, Registration
-
-    key, name = _names(ws)
-    return Registration.acquire(Entry(
-        key=key, name=name, workspace=ws, pid=os.getpid(),
-        socket=str(registry.socket_path(key)),
-    ))
-
-
 def test_serve_already_running_makes_sure_the_printed_url_works(tmp_path, fake_launch):
     """The gateway exits a minute after the last daemon it saw, and a daemon
     may have been started with --no-gateway. The URL we print must be live."""
     ws = _ws(tmp_path)
-    reg = _serve_holder(ws)
+    reg = register_daemon(ws)
     try:
         out = _run_cli(["serve", "--logdir", ws, "--no-cache"])
     finally:
@@ -1453,7 +1439,7 @@ def test_serve_already_running_makes_sure_the_printed_url_works(tmp_path, fake_l
 def test_serve_already_running_says_when_the_gateway_is_unavailable(tmp_path, fake_launch):
     fake_launch["gateway_result"] = (False, "port 7861 is in use by another program")
     ws = _ws(tmp_path)
-    reg = _serve_holder(ws)
+    reg = register_daemon(ws)
     try:
         out = _run_cli(["serve", "--logdir", ws, "--no-cache"])
     finally:
@@ -1465,7 +1451,7 @@ def test_serve_already_running_says_when_the_gateway_is_unavailable(tmp_path, fa
 
 def test_serve_already_running_respects_no_gateway(tmp_path, fake_launch):
     ws = _ws(tmp_path)
-    reg = _serve_holder(ws)
+    reg = register_daemon(ws)
     try:
         out = _run_cli(["serve", "--logdir", ws, "--no-cache", "--no-gateway"])
     finally:

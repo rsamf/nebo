@@ -1,12 +1,11 @@
 """The browser gateway — one TCP port in front of every project's daemon.
 
 Project daemons listen on Unix sockets (``nebo.core.registry``), which the
-CLI, MCP bridge and SDK dial directly. A browser cannot, so this process
-holds the one well-known TCP port (7861) and forwards by path:
+CLI and MCP bridge dial directly. A browser cannot, so this process holds
+the one well-known TCP port (7861) and forwards by path:
 
     /                     a page listing the live projects
     /p/<project>/<rest>   -> /<rest> on that project's socket
-    /_nebo/gateway        identity JSON (how `nebo serve` recognises us)
 
 Design constraints, all deliberate:
 
@@ -29,6 +28,9 @@ Design constraints, all deliberate:
   ``curl --http2``) is hop-by-hop noise: the header is dropped and the
   request is handled like every other one. Splicing on the mere presence of
   the header would hand the rest of the connection to the first project.
+- **It says what it is.** Every response the gateway generates itself (never
+  one it relays) carries ``X-Nebo-Gateway``, which is how the SDK and CLI
+  tell "you reached the gateway" from "the daemon said no".
 
 The price is no keep-alive on the browser path — one connection per fetch,
 which is negligible on loopback or a LAN.
@@ -39,47 +41,57 @@ from __future__ import annotations
 import argparse
 import asyncio
 import html
+import http
 import json
-import os
 import re
 import signal
 import socket
 import subprocess
 import sys
 import time
-from typing import Any, Optional
+from dataclasses import dataclass
+from typing import Optional
 
 from nebo.core import registry
 
-PREFIX = "/p/"
-IDENTITY_PATH = "/_nebo/gateway"
+PREFIX = registry.PROJECT_PREFIX
 MAX_HEAD = 64 * 1024
 HEAD_TIMEOUT_S = 10.0
 # How long a daemon may take to answer a WebSocket handshake.
 UPGRADE_TIMEOUT_S = 30.0
 _CHUNK = 64 * 1024
-# After refusing a request whose body we never read, keep reading briefly
-# before closing: closing a socket with unread input makes the kernel send a
-# reset, which can destroy the very error response the client is waiting for.
+# After answering a request itself, the gateway half-closes and keeps reading
+# this long before closing: closing a socket with unread input (a body it
+# never consumed, a pipelined request) makes the kernel send a reset, which
+# can destroy the very response the client is waiting for.
 _LINGER_S = 0.25
+# How long `ensure_gateway` waits for a gateway it spawned to bind.
+_START_WAIT_S = 5.0
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 _HOP_HEADERS = {"connection", "keep-alive", "proxy-connection", "x-forwarded-prefix"}
 # Dropped too unless the request is a WebSocket handshake.
 _UPGRADE_HEADERS = {"upgrade", "http2-settings"}
-_REASONS = {
-    200: "OK", 308: "Permanent Redirect", 400: "Bad Request",
-    404: "Not Found", 408: "Request Timeout", 411: "Length Required",
-    431: "Request Header Fields Too Large", 502: "Bad Gateway",
-}
 
 
-def _version() -> str:
+def _parse_head(head: bytes) -> tuple[str, list[str], dict[str, str]]:
+    """Split an HTTP head into its start line, its raw header lines (for
+    forwarding verbatim) and a lower-cased lookup of them."""
+    lines = head[:-4].decode("latin-1").split("\r\n")
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        name, sep, value = line.partition(":")
+        if sep:
+            headers[name.strip().lower()] = value.strip()
+    return lines[0], lines[1:], headers
+
+
+def _content_length(headers: dict[str, str]) -> Optional[int]:
+    """The declared body length — 0 when absent, ``None`` when malformed."""
     try:
-        from nebo import __version__
-
-        return str(__version__)
-    except Exception:
-        return ""
+        length = int(headers.get("content-length") or 0)
+    except ValueError:
+        return None
+    return length if length >= 0 else None
 
 
 def _hostname(host_header: str) -> str:
@@ -132,6 +144,58 @@ code {{ font: 14px ui-monospace, monospace; }}
     return page.encode("utf-8")
 
 
+@dataclass
+class _Request:
+    method: str
+    path: str
+    query: str  # "" or "?a=b"
+    version: str
+    header_lines: list[str]
+    headers: dict[str, str]
+
+
+class _Client:
+    """One browser connection, and the gateway's own way of answering it."""
+
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self.reader = reader
+        self.writer = writer
+        self.head_only = False  # set once the request is known to be a HEAD
+
+    async def reply(
+        self,
+        status: int,
+        body: bytes = b"",
+        content_type: str = "application/json",
+        headers: Optional[dict[str, str]] = None,
+    ) -> None:
+        lines = [
+            f"HTTP/1.1 {status} {http.HTTPStatus(status).phrase}",
+            f"Content-Type: {content_type}",
+            f"Content-Length: {len(body)}",
+            "Cache-Control: no-store",
+            "Connection: close",
+            f"{registry.GATEWAY_HEADER}: 1",
+        ]
+        lines += [f"{k}: {v}" for k, v in (headers or {}).items()]
+        self.writer.write(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
+        if not self.head_only:
+            self.writer.write(body)
+        await self.writer.drain()
+        # Half-close and drain (see _LINGER_S). A client that has read its
+        # response closes at once, so this rarely waits.
+        if self.writer.can_write_eof():
+            self.writer.write_eof()
+        try:
+            while await asyncio.wait_for(self.reader.read(_CHUNK), _LINGER_S):
+                pass
+        except (asyncio.TimeoutError, ConnectionError, ValueError):
+            pass
+
+    async def json(self, status: int, payload: dict) -> None:
+        await self.reply(status, json.dumps(payload).encode("utf-8"))
+
+
 class Gateway:
     """The listening gateway. ``start()`` binds; ``stop()`` tears down."""
 
@@ -141,9 +205,9 @@ class Gateway:
         self._server: Optional[asyncio.AbstractServer] = None
         self._lock: Optional[registry.GatewayLock] = None
         self._tasks: set[asyncio.Task] = set()
-        # project name -> workspace key. Only a hint: every hit is re-checked
-        # against the registry, so a restarted or dead daemon is never served
-        # from memory.
+        # Socket-mode project name -> workspace key, as of the last registry
+        # scan. Only a hint: every hit is re-checked against the registry, so
+        # a restarted or dead daemon is never served from memory.
         self._names: dict[str, str] = {}
 
     @property
@@ -187,7 +251,12 @@ class Gateway:
         if task is not None:
             self._tasks.add(task)
         try:
-            await self._handle(reader, writer)
+            client = _Client(reader, writer)
+            request = await self._read_request(client)
+            if request is not None:
+                route = await self._route(client, request)
+                if route is not None:
+                    await self._forward(client, request, *route)
         except (ConnectionError, asyncio.IncompleteReadError, OSError):
             pass
         finally:
@@ -198,176 +267,140 @@ class Gateway:
             except Exception:
                 pass
 
-    async def _reply(
-        self,
-        reader: asyncio.StreamReader,
-        writer: asyncio.StreamWriter,
-        status: int,
-        body: bytes = b"",
-        content_type: str = "application/json",
-        headers: Optional[dict[str, str]] = None,
-        *,
-        head_only: bool = False,
-        linger: bool = False,
-    ) -> None:
-        lines = [
-            f"HTTP/1.1 {status} {_REASONS.get(status, 'Error')}",
-            f"Content-Type: {content_type}",
-            f"Content-Length: {len(body)}",
-            "Cache-Control: no-store",
-            "Connection: close",
-        ]
-        for k, v in (headers or {}).items():
-            lines.append(f"{k}: {v}")
-        writer.write(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
-        if not head_only:
-            writer.write(body)
-        await writer.drain()
-        if linger:
-            if writer.can_write_eof():
-                writer.write_eof()
-            try:
-                while await asyncio.wait_for(reader.read(_CHUNK), _LINGER_S):
-                    pass
-            except (asyncio.TimeoutError, ConnectionError, ValueError):
-                pass
+    async def _read_request(self, client: _Client) -> Optional[_Request]:
+        """The one request this connection gets, or ``None`` after answering
+        a malformed one."""
+        try:
+            head = await asyncio.wait_for(
+                client.reader.readuntil(b"\r\n\r\n"), HEAD_TIMEOUT_S
+            )
+        except asyncio.LimitOverrunError:
+            await client.json(431, {"error": "request_head_too_large"})
+            return None
+        except asyncio.IncompleteReadError as e:
+            if e.partial:
+                await client.json(400, {"error": "bad_request"})
+            return None
+        except asyncio.TimeoutError:
+            await client.json(408, {"error": "request_timeout"})
+            return None
 
-    async def _json(self, reader, writer, status: int, payload: dict, **kw: Any) -> None:
-        # `nebo_gateway` is how the SDK and CLI tell "you reached the
-        # gateway" from "the daemon said no" — see nebo.core.client.
-        body = json.dumps({"nebo_gateway": True, **payload}).encode("utf-8")
-        await self._reply(reader, writer, status, body, **kw)
+        start_line, header_lines, headers = _parse_head(head)
+        parts = start_line.split(" ")
+        if len(parts) != 3 or not parts[2].startswith("HTTP/"):
+            await client.json(400, {"error": "bad_request"})
+            return None
+        method, target, version = parts
+        # Browsers send origin-form; tolerate absolute-form from a proxy.
+        if "://" in target.split("?", 1)[0]:
+            target = "/" + target.split("://", 1)[1].partition("/")[2]
+        path, _, query = target.partition("?")
+        client.head_only = method == "HEAD"
+        return _Request(
+            method, path, f"?{query}" if query else "", version, header_lines, headers
+        )
+
+    def _rescan(self) -> None:
+        self._names = {e.name: e.key for e in registry.list_live() if e.socket}
 
     def _find(self, name: str) -> Optional[registry.Entry]:
+        """The live socket daemon called ``name``. A miss leaves ``_names``
+        freshly scanned."""
         key = self._names.get(name)
         if key is not None:
             entry = registry.lookup(key)
             if entry is not None and entry.name == name:
                 return entry
-        self._names = {e.name: e.key for e in registry.list_live()}
+        self._rescan()
         key = self._names.get(name)
         return registry.lookup(key) if key is not None else None
 
-    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        try:
-            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), HEAD_TIMEOUT_S)
-        except asyncio.LimitOverrunError:
-            await self._json(reader, writer, 431, {"error": "request_head_too_large"}, linger=True)
-            return
-        except asyncio.IncompleteReadError as e:
-            if e.partial:
-                await self._json(reader, writer, 400, {"error": "bad_request"})
-            return
-        except asyncio.TimeoutError:
-            await self._json(reader, writer, 408, {"error": "request_timeout"})
-            return
-
-        lines = head[:-4].decode("latin-1").split("\r\n")
-        parts = lines[0].split(" ")
-        if len(parts) != 3 or not parts[2].startswith("HTTP/"):
-            await self._json(reader, writer, 400, {"error": "bad_request"}, linger=True)
-            return
-        method, target, version = parts
-        header_lines = lines[1:]
-        headers: dict[str, str] = {}
-        for line in header_lines:
-            name, sep, value = line.partition(":")
-            if sep:
-                headers[name.strip().lower()] = value.strip()
-
-        # Browsers send origin-form; tolerate absolute-form from a proxy.
-        if "://" in target.split("?", 1)[0]:
-            target = "/" + target.split("://", 1)[1].partition("/")[2]
-        path, _, query = target.partition("?")
-        suffix = f"?{query}" if query else ""
-        head_only = method == "HEAD"
-        has_body = bool(headers.get("content-length", "0").strip("0")) or (
-            "transfer-encoding" in headers
-        )
-
+    async def _route(
+        self, client: _Client, request: _Request
+    ) -> Optional[tuple[str, str, registry.Entry]]:
+        """``(project, rest of path, entry)`` for a request to forward;
+        otherwise answers it here and returns ``None``."""
+        path = request.path
         if path == "/":
-            page = _index_page(registry.list_live(), headers.get("host", ""))
-            await self._reply(
-                reader, writer, 200, page, "text/html; charset=utf-8",
-                head_only=head_only, linger=has_body,
-            )
-            return
-        if path == IDENTITY_PATH:
-            await self._json(reader, writer, 200, {
-                "version": _version(),
-                "pid": os.getpid(),
-                "projects": [e.name for e in registry.list_live()],
-            }, head_only=head_only, linger=has_body)
-            return
+            page = _index_page(registry.list_live(), request.headers.get("host", ""))
+            await client.reply(200, page, "text/html; charset=utf-8")
+            return None
         if not path.startswith(PREFIX):
-            await self._json(reader, writer, 404, {
+            await client.json(404, {
                 "error": "not_found",
                 "detail": (
                     "this is the nebo gateway; each project's UI and API live "
                     "under /p/<project>/ — see / for the list"
                 ),
-            }, head_only=head_only, linger=has_body)
-            return
+            })
+            return None
 
         name, slash, rest = path[len(PREFIX):].partition("/")
-        if not slash and _NAME_RE.match(name):
+        valid = bool(_NAME_RE.match(name))
+        if valid and not slash:
             # Relative asset URLs only resolve under the trailing slash.
-            await self._reply(
-                reader, writer, 308, b"", "text/plain",
-                {"Location": f"{PREFIX}{name}/{suffix}"}, linger=has_body,
+            await client.reply(
+                308, b"", "text/plain",
+                {"Location": f"{PREFIX}{name}/{request.query}"},
             )
-            return
-        entry = self._find(name) if _NAME_RE.match(name) else None
-        if entry is None or not entry.socket:
-            await self._json(reader, writer, 404, {
-                "error": "unknown_project",
-                "projects": [e.name for e in registry.list_live() if e.socket],
-            }, head_only=head_only, linger=has_body)
-            return
+            return None
+        if valid:
+            entry = self._find(name)
+        else:
+            entry = None
+            self._rescan()
+        if entry is None:
+            await client.json(404, {
+                "error": "unknown_project", "projects": sorted(self._names),
+            })
+            return None
+        return name, rest, entry
 
+    async def _forward(
+        self, client: _Client, request: _Request, name: str, rest: str,
+        entry: registry.Entry,
+    ) -> None:
+        headers = request.headers
         websocket = headers.get("upgrade", "").strip().lower() == "websocket"
         if "transfer-encoding" in headers:
-            await self._json(reader, writer, 411, {
+            await client.json(411, {
                 "error": "length_required",
                 "detail": "the nebo gateway needs a Content-Length on request bodies",
-            }, linger=True)
+            })
             return
-        try:
-            length = int(headers.get("content-length") or 0)
-            if length < 0:
-                raise ValueError
-        except ValueError:
-            await self._json(reader, writer, 400, {"error": "bad_content_length"}, linger=True)
+        length = _content_length(headers)
+        if length is None:
+            await client.json(400, {"error": "bad_content_length"})
             return
 
+        unreachable = {"error": "daemon_unreachable", "project": name}
         try:
             up_reader, up_writer = await asyncio.open_unix_connection(entry.socket)
         except OSError:
-            await self._json(reader, writer, 502, {
-                "error": "daemon_unreachable", "project": name,
-            }, head_only=head_only, linger=has_body)
+            await client.json(502, unreachable)
             return
 
         dropped = _HOP_HEADERS if websocket else _HOP_HEADERS | _UPGRADE_HEADERS
         kept = [
-            line for line in header_lines
+            line for line in request.header_lines
             if line.partition(":")[0].strip().lower() not in dropped
         ]
         kept.append("Connection: Upgrade" if websocket else "Connection: close")
         kept.append(f"X-Forwarded-Prefix: {PREFIX}{name}")
-        new_head = "\r\n".join([f"{method} /{rest}{suffix} {version}", *kept]) + "\r\n\r\n"
-
+        start_line = f"{request.method} /{rest}{request.query} {request.version}"
         try:
-            up_writer.write(new_head.encode("latin-1"))
+            up_writer.write(("\r\n".join([start_line, *kept]) + "\r\n\r\n").encode("latin-1"))
             await up_writer.drain()
-            if websocket and not await self._websocket_accepted(
-                reader, writer, up_reader, name
-            ):
-                return
+            if websocket:
+                accepted = await self._relay_handshake(client, up_reader)
+                if accepted is None:
+                    await client.json(502, unreachable)
+                if not accepted:
+                    return
             inbound = asyncio.ensure_future(
-                self._client_to_upstream(reader, up_writer, None if websocket else length)
+                self._client_to_upstream(client.reader, up_writer, None if websocket else length)
             )
-            outbound = asyncio.ensure_future(self._pipe(up_reader, writer))
+            outbound = asyncio.ensure_future(self._pipe(up_reader, client.writer))
             try:
                 # Whichever side finishes first ends the exchange: the daemon
                 # closing means the response is complete; the client closing
@@ -383,19 +416,17 @@ class Gateway:
             except Exception:
                 pass
 
-    async def _websocket_accepted(
-        self,
-        reader: asyncio.StreamReader,
-        writer: asyncio.StreamWriter,
-        up_reader: asyncio.StreamReader,
-        name: str,
-    ) -> bool:
+    @staticmethod
+    async def _relay_handshake(
+        client: _Client, up_reader: asyncio.StreamReader
+    ) -> Optional[bool]:
         """Relay the daemon's answer to a WebSocket handshake.
 
-        True only for ``101`` — the caller may then splice. Anything else is
-        an ordinary response: it is relayed (exactly its ``Content-Length``,
-        since the daemon was not asked to close) and the exchange is over,
-        with nothing further from the client ever reaching the daemon.
+        ``True`` only for ``101`` — the caller may then splice. ``False`` for
+        anything else: an ordinary response, relayed (exactly its
+        ``Content-Length``, since the daemon was not asked to close), after
+        which the exchange is over and nothing further from the client ever
+        reaches the daemon. ``None`` if the daemon never answered.
         """
         try:
             head = await asyncio.wait_for(
@@ -403,34 +434,24 @@ class Gateway:
             )
         except (asyncio.TimeoutError, asyncio.IncompleteReadError,
                 asyncio.LimitOverrunError, ConnectionError, OSError):
-            await self._json(reader, writer, 502, {
-                "error": "daemon_unreachable", "project": name,
-            })
-            return False
-        writer.write(head)
-        await writer.drain()
-        lines = head[:-4].decode("latin-1").split("\r\n")
-        status = lines[0].split(" ")
+            return None
+        client.writer.write(head)
+        await client.writer.drain()
+        status_line, _, headers = _parse_head(head)
+        status = status_line.split(" ")
         if len(status) >= 2 and status[1] == "101":
             return True
-        length = 0
-        for line in lines[1:]:
-            key, sep, value = line.partition(":")
-            if sep and key.strip().lower() == "content-length":
-                try:
-                    length = max(0, int(value.strip()))
-                except ValueError:
-                    length = 0
+        remaining = _content_length(headers) or 0
         try:
-            while length > 0:
+            while remaining > 0:
                 data = await asyncio.wait_for(
-                    up_reader.read(min(_CHUNK, length)), UPGRADE_TIMEOUT_S
+                    up_reader.read(min(_CHUNK, remaining)), UPGRADE_TIMEOUT_S
                 )
                 if not data:
                     break
-                length -= len(data)
-                writer.write(data)
-                await writer.drain()
+                remaining -= len(data)
+                client.writer.write(data)
+                await client.writer.drain()
         except (asyncio.TimeoutError, ConnectionError, OSError):
             pass
         return False
@@ -496,7 +517,8 @@ async def serve_gateway(
         await gateway.stop()
 
 
-def _port_in_use(port: int) -> bool:
+def port_in_use(port: int) -> bool:
+    """Whether something is listening on ``port`` on this machine."""
     for family, addr in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
         try:
             with socket.socket(family, socket.SOCK_STREAM) as s:
@@ -508,15 +530,15 @@ def _port_in_use(port: int) -> bool:
     return False
 
 
-def ensure_gateway(port: Optional[int] = None, wait_s: float = 5.0) -> tuple[bool, str]:
+def ensure_gateway(port: Optional[int] = None) -> tuple[bool, str]:
     """Make sure a gateway is running; start a detached one if not.
 
     Returns ``(True, base_url)`` or ``(False, reason)``. The spawned gateway
     exits by itself once every project daemon is gone.
     """
-    info = registry.gateway_info()
-    if info and info.get("port"):
-        return True, f"http://localhost:{info['port']}"
+    url = registry.gateway_url()
+    if url:
+        return True, url
     if port is None:
         port = registry.gateway_port()
     proc = subprocess.Popen(
@@ -525,24 +547,52 @@ def ensure_gateway(port: Optional[int] = None, wait_s: float = 5.0) -> tuple[boo
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL, start_new_session=True,
     )
-    deadline = time.monotonic() + wait_s
-    while time.monotonic() < deadline:
-        info = registry.gateway_info()
-        if info and info.get("port"):
-            return True, f"http://localhost:{info['port']}"
-        if proc.poll() is not None:
+    deadline = time.monotonic() + _START_WAIT_S
+    while True:
+        # Checked after the spawn exits too: another `nebo serve` may have
+        # won the race to start one at the same moment.
+        url = registry.gateway_url()
+        if url:
+            return True, url
+        if proc.poll() is not None or time.monotonic() >= deadline:
             break
-        time.sleep(0.05)
-    # Lost a race to another `nebo serve` starting one at the same moment?
-    info = registry.gateway_info()
-    if info and info.get("port"):
-        return True, f"http://localhost:{info['port']}"
+        time.sleep(0.02)
     if proc.poll() is None:
         proc.terminate()
-        return False, f"the gateway did not come up on port {port} within {wait_s:.0f}s"
-    if _port_in_use(port):
+        return False, f"the gateway did not come up on port {port} within {_START_WAIT_S:.0f}s"
+    if port_in_use(port):
         return False, f"port {port} is in use by another program"
     return False, f"the gateway failed to start on port {port} (exit code {proc.returncode})"
+
+
+def run(host: str = "localhost", port: Optional[int] = None, *, exit_when_idle: bool = False) -> int:
+    """Serve until interrupted; returns a process exit status."""
+
+    async def _serve() -> None:
+        task = asyncio.ensure_future(
+            serve_gateway(host, port, exit_when_idle=exit_when_idle)
+        )
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, task.cancel)
+            except (NotImplementedError, RuntimeError):
+                pass
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    try:
+        asyncio.run(_serve())
+    except registry.RegistryError as e:  # incl. GatewayRunningError
+        print(f"nebo gateway: {e}", file=sys.stderr)
+        return 1
+    except OSError as e:
+        shown = port if port is not None else registry.gateway_port()
+        print(f"nebo gateway: cannot listen on {host}:{shown} — {e}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -558,32 +608,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--exit-when-idle", action="store_true",
                         help="Exit once no project daemon has been running for a minute")
     args = parser.parse_args(argv)
-
-    async def _run() -> None:
-        task = asyncio.ensure_future(
-            serve_gateway(args.host, args.port, exit_when_idle=args.exit_when_idle)
-        )
-        loop = asyncio.get_running_loop()
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            try:
-                loop.add_signal_handler(sig, task.cancel)
-            except (NotImplementedError, RuntimeError):
-                pass
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-
-    try:
-        asyncio.run(_run())
-    except registry.RegistryError as e:  # incl. GatewayRunningError
-        print(f"nebo gateway: {e}", file=sys.stderr)
-        return 1
-    except OSError as e:
-        print(f"nebo gateway: cannot listen on {args.host}:{args.port or registry.gateway_port()} — {e}",
-              file=sys.stderr)
-        return 1
-    return 0
+    return run(args.host, args.port, exit_when_idle=args.exit_when_idle)
 
 
 if __name__ == "__main__":
