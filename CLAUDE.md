@@ -271,11 +271,23 @@ key, three consumers (cache db, registry, discovery). Don't invent a second.
   hands the rest of the connection to the first project. Client
   EOF ends the exchange (nginx's default), so a vanished client can't pin a
   long-poll. Don't add keep-alive or response parsing without re-deriving
-  that isolation. Project names are `<dir>-<key[:4]>` — always suffixed, so a
-  URL never depends on start order. `ensure_gateway()` (called by `nebo
+  that isolation. `ensure_gateway()` (called by `nebo
   serve`) spawns a detached `--exit-when-idle` gateway that leaves a minute
   after the last daemon; its single-owner flock is `gateway.lock`, and
   `gateway_port()` prefers a running gateway's real port.
+- **Project names** (`workspace.py:project_name`) are one URL path segment
+  and the gateway's routing key. Derived, a name is `<dir>-<key[:4]>` —
+  always suffixed, so a URL never depends on start order. `nebo serve --name
+  X` sets a **bare** one, remembered in `<workspace>/meta/project.json`
+  (beside the run tree, outside the disposable cache; local workspaces only
+  — an archive is read-only), which `project_name` then returns for every
+  caller: CLI, launcher and `/health` agree with no handoff. Names are
+  **unique among live daemons**: `Registration.acquire` checks after
+  publishing and raises `NameInUseError` (so two daemons racing for one name
+  both back off), and `cmd_serve` pre-checks for a friendly message. That
+  uniqueness is what lets the gateway route by name alone. A refused or
+  failed `serve --name` writes nothing; renaming a running daemon requires
+  stopping it (its registry entry carries the old name).
 - **UI mount path** (`ui/src/lib/base.ts`): `BASE_PATH` is read off the page
   URL (`/p/<project>` or `''`) — nothing is baked in, and Vite builds with
   `base: './'`, so one bundle serves at `/` and under the gateway. REST, media

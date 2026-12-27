@@ -111,6 +111,20 @@ Starting a daemon for a workspace that already has one is not an error:
     Direct mode: the interface to bind (implies ``--port 7861`` unless
     given). Default: none (socket mode).
 
+.. option:: --name <name>
+
+    Name this project. The name is its label in ``nebo projects`` and its
+    path on the gateway: ``nebo serve --name vision`` serves the UI at
+    ``http://localhost:7861/p/vision/``. Lowercase letters, digits and
+    hyphens, at most 48 characters.
+
+    The name is **remembered** in the workspace (``.nebo/meta/project.json``),
+    so later ``nebo serve`` runs use it without the flag. Two running
+    projects can't share a name: the second is refused and told which
+    project holds it. To rename a running project, ``nebo stop`` it first.
+    Default: ``<directory>-<4 hex characters>``. Not available for a bucket
+    (``hf://``) workspace, which is read-only.
+
 .. option:: --no-gateway
 
     Socket mode only: don't auto-start the browser gateway.
@@ -421,7 +435,8 @@ normally listen on a Unix socket there. Three things follow:
 * **One URL for the browser.** The gateway holds port 7861:
   ``http://localhost:7861/`` lists the running projects and
   ``/p/<project>/`` is each project's UI and API. A project's name is its
-  directory name plus a short hash, so the URL is stable across restarts.
+  directory name plus a short hash, so the URL is stable across restarts —
+  or a name of your choosing, with ``nebo serve --name``.
 
 A daemon started with ``--port`` skips all of this and serves directly on
 that port, exactly as before — the right shape for a container or a

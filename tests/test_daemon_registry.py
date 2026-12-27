@@ -241,3 +241,30 @@ def test_health_hides_the_workspace_path_when_auth_is_on(logdir, monkeypatch):
     assert body["workspace"] is None
     assert body["workspace_key"] == workspace_key(logdir)
     assert body["project"]
+
+
+def test_launcher_and_health_use_the_remembered_name(logdir, served):
+    from nebo.server.workspace import set_project_name
+
+    set_project_name(normalize_workspace(logdir), "vision")
+    key = workspace_key(logdir)
+    assert launch.run_daemon(uds=str(registry.socket_path(key))) == 0
+    assert served["live"][0].name == "vision"
+    with TestClient(create_daemon_app()) as client:
+        assert client.get("/health").json()["project"] == "vision"
+
+
+def test_launcher_refuses_a_name_in_use(logdir, served, capsys):
+    from nebo.server.workspace import set_project_name
+
+    set_project_name(normalize_workspace(logdir), "vision")
+    other = Registration.acquire(Entry(
+        key="f" * 16, name="vision", workspace="/elsewhere/.nebo", pid=os.getpid(), port=9001,
+    ))
+    try:
+        key = workspace_key(logdir)
+        status = launch.run_daemon(uds=str(registry.socket_path(key)))
+    finally:
+        other.release()
+    assert status == launch.STARTUP_FAILURE and served["runs"] == 0
+    assert "'vision' is already used" in capsys.readouterr().err

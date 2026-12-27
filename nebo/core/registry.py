@@ -69,6 +69,19 @@ class DaemonRunningError(RegistryError):
         )
 
 
+class NameInUseError(RegistryError):
+    """Another live daemon already goes by this project name."""
+
+    def __init__(self, name: str, holder: "Entry") -> None:
+        self.name = name
+        self.holder = holder
+        super().__init__(
+            f"the project name {name!r} is already used by the daemon serving "
+            f"{holder.workspace} (pid {holder.pid}) — give this project "
+            "another with `nebo serve --name <name>`"
+        )
+
+
 class GatewayRunningError(RegistryError):
     """Another live gateway already fronts this registry directory."""
 
@@ -315,6 +328,13 @@ class Registration:
         except _ClaimHeld:
             raise DaemonRunningError(entry.key, lookup(entry.key)) from None
         claim.publish(asdict(entry))
+        # Names are how the gateway routes (/p/<name>/), so they are unique
+        # among live daemons. Checked after publishing: of two daemons taking
+        # one name at the same moment, each sees the other and both back off.
+        clash = name_holder(entry.name, other_than=entry.key)
+        if clash is not None:
+            claim.release()
+            raise NameInUseError(entry.name, clash)
         return cls(entry, claim)
 
     def release(self) -> None:
@@ -349,6 +369,15 @@ def list_live() -> list[Entry]:
     }
     live = [entry for key in keys if (entry := lookup(key, sweep=True)) is not None]
     return sorted(live, key=lambda e: (e.name, e.key))
+
+
+def name_holder(name: str, *, other_than: str) -> Optional[Entry]:
+    """The live daemon using project ``name``, ignoring workspace
+    ``other_than`` (which may keep its own name across a restart)."""
+    for entry in list_live():
+        if entry.name == name and entry.key != other_than:
+            return entry
+    return None
 
 
 # ── The browser gateway ──────────────────────────────────────────────────

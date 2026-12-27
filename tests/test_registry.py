@@ -353,3 +353,29 @@ def test_no_flock_second_daemon_is_refused(no_flock, monkeypatch):
     _health_fake(monkeypatch, key=KEY)
     with pytest.raises(DaemonRunningError):
         Registration.acquire(Entry(key=KEY, name="x", workspace="/w", pid=99, port=9002))
+
+
+# ── Project names are unique among live daemons ──────────────────────────
+
+
+def test_acquire_refuses_a_name_another_workspace_is_using(daemons):
+    """The gateway routes /p/<name>/ by name alone, so two live daemons can
+    never share one — whichever starts second must fail, and leave nothing."""
+    first = Registration.acquire(_entry(KEY, "vision"))
+    try:
+        with pytest.raises(registry.NameInUseError) as exc:
+            Registration.acquire(_entry(KEY2, "vision"))
+        assert exc.value.holder.key == KEY
+        assert "vision" in str(exc.value) and "--name" in str(exc.value)
+        assert registry.lookup(KEY2) is None
+        assert not (daemons / f"{KEY2}.json").exists()
+        assert [e.key for e in registry.list_live()] == [KEY]
+        # ...and the claim was let go, so a different name starts fine.
+        Registration.acquire(_entry(KEY2, "other")).release()
+    finally:
+        first.release()
+
+
+def test_a_name_is_free_again_once_its_daemon_stops(daemons):
+    Registration.acquire(_entry(KEY, "vision")).release()
+    Registration.acquire(_entry(KEY2, "vision")).release()

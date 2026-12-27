@@ -1505,3 +1505,103 @@ def test_background_start_failure_shows_the_daemons_own_error(tmp_path, serve_en
     assert 'File "' not in err and "Traceback" not in err  # ...not its stack
     assert str(log) in err and log.exists()
     assert registry.lookup(key) is None
+
+
+# ─── nebo serve --name ───────────────────────────────────────────────────────
+
+
+def _stored_name(ws: str):
+    from nebo.server.workspace import stored_project_name
+
+    return stored_project_name(ws)
+
+
+def test_serve_name_is_used_and_remembered(tmp_path, fake_launch):
+    ws = _ws(tmp_path)
+    out = _run_cli(["serve", "--logdir", ws, "--no-cache", "--name", "vision"])
+    assert "http://localhost:7861/p/vision/" in out
+    assert "project vision" in out
+    assert _stored_name(ws) == "vision"
+    # Next time, with no flag — e.g. an agent starting the daemon.
+    out = _run_cli(["serve", "--logdir", ws, "--no-cache"])
+    assert "http://localhost:7861/p/vision/" in out
+
+
+def test_serve_rejects_an_invalid_name(tmp_path, fake_launch):
+    ws = _ws(tmp_path)
+    code, err = _run_cli_with_stderr(["serve", "--logdir", ws, "--no-cache", "--name", "My Proj"])
+    assert code == 2
+    assert "lowercase" in err and "'My Proj'" in err
+    assert _stored_name(ws) is None and fake_launch["uvicorn"] == []
+
+
+def test_serve_refuses_a_name_another_project_is_using(tmp_path, fake_launch):
+    from nebo.core.registry import Entry, Registration
+
+    other = _ws(tmp_path / "other")
+    reg = Registration.acquire(Entry(
+        key=_names(other)[0], name="vision", workspace=other, pid=os.getpid(), port=9001,
+    ))
+    ws = _ws(tmp_path / "mine")
+    try:
+        code, err = _run_cli_with_stderr(["serve", "--logdir", ws, "--no-cache", "--name", "vision"])
+    finally:
+        reg.release()
+    assert code == 2
+    assert "'vision' is already used" in err and other in err
+    assert _stored_name(ws) is None, "a refused name must not be remembered"
+    assert fake_launch["uvicorn"] == []
+
+
+def test_serve_refuses_to_start_when_its_remembered_name_is_taken(tmp_path, fake_launch):
+    from nebo.core.registry import Entry, Registration
+    from nebo.server.workspace import set_project_name
+
+    ws = _ws(tmp_path / "mine")
+    set_project_name(ws, "vision")
+    other = _ws(tmp_path / "other")
+    reg = Registration.acquire(Entry(
+        key=_names(other)[0], name="vision", workspace=other, pid=os.getpid(), port=9001,
+    ))
+    try:
+        code, err = _run_cli_with_stderr(["serve", "--logdir", ws, "--no-cache"])
+    finally:
+        reg.release()
+    assert code == 2 and "'vision' is already used" in err and "--name" in err
+    assert fake_launch["uvicorn"] == []
+
+
+def test_serve_name_on_a_running_daemon_asks_for_a_restart(tmp_path, fake_launch):
+    """The running daemon is registered — and routed — under its old name;
+    a rename can only take effect on the next start."""
+    ws = _ws(tmp_path)
+    reg = register_daemon(ws)
+    old = _names(ws)[1]
+    try:
+        code, err = _run_cli_with_stderr(["serve", "--logdir", ws, "--no-cache", "--name", "vision"])
+    finally:
+        reg.release()
+    assert code == 2
+    assert old in err and "nebo stop" in err and "--name vision" in err
+    assert _stored_name(ws) is None
+
+
+def test_serve_with_the_name_it_already_has_is_just_already_running(tmp_path, fake_launch):
+    from nebo.server.workspace import set_project_name
+
+    ws = _ws(tmp_path)
+    set_project_name(ws, "vision")
+    reg = register_daemon(ws)
+    try:
+        out = _run_cli(["serve", "--logdir", ws, "--no-cache", "--name", "vision"])
+    finally:
+        reg.release()
+    assert "already running" in out and "/p/vision/" in out
+
+
+def test_serve_name_is_refused_for_a_bucket_workspace(fake_launch):
+    code, err = _run_cli_with_stderr(
+        ["serve", "--logdir", "hf://buckets/acme/runs", "--no-cache", "--name", "vision"]
+    )
+    assert code == 2 and "read-only" in err
+    assert fake_launch["uvicorn"] == []

@@ -25,10 +25,12 @@ from pathlib import Path
 
 from nebo.server.workspace import (
     WorkspaceError,
+    check_project_name,
     is_remote_uri,
     normalize_workspace,
     project_name,
     resolve_workspace,
+    set_project_name,
     workspace_key,
 )
 
@@ -190,14 +192,40 @@ def cmd_serve(args: argparse.Namespace) -> None:
         sys.exit(2)
     logdir_remote = is_remote_uri(logdir_key)
     ws_key = workspace_key(logdir_key)
-    ws_name = project_name(logdir_key)
+
+    # --name: the project's label, and its path on the gateway. Checked here,
+    # remembered in the workspace's meta/ only once the daemon is about to
+    # start, so a refused serve leaves nothing behind.
+    name = getattr(args, "name", None)
+    if name is not None:
+        try:
+            check_project_name(logdir_key, name)
+        except (ValueError, WorkspaceError) as e:
+            print(f"nebo serve: {e}", file=sys.stderr)
+            sys.exit(2)
+    ws_name = name or project_name(logdir_key)
 
     # The refusal is scoped to THIS workspace. Another project's daemon —
     # whatever port or socket it holds — is none of our business.
     holder = registry.lookup(ws_key)
     if holder is not None:
+        if name is not None and name != holder.name:
+            print(
+                f"nebo serve: this workspace's daemon is already running as "
+                f"{holder.name!r} (PID {holder.pid}).\n"
+                f"  To rename it, stop it first: `nebo stop`, then "
+                f"`nebo serve --name {name}`.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
         _print_already_running(holder, no_gateway)
         return
+    # A name is how the gateway routes, so no two live daemons share one.
+    # The daemon re-checks this when it claims the workspace.
+    taken = registry.name_holder(ws_name, other_than=ws_key)
+    if taken is not None:
+        print(f"nebo serve: {registry.NameInUseError(ws_name, taken)}", file=sys.stderr)
+        sys.exit(2)
 
     remote = getattr(args, "remote", None)
     ephemeral = getattr(args, "remote_ephemeral", False)
@@ -307,6 +335,9 @@ def cmd_serve(args: argparse.Namespace) -> None:
 
     if getattr(args, "idle_timeout", None):
         os.environ["NEBO_IDLE_TIMEOUT"] = str(args.idle_timeout)
+
+    if name is not None:
+        set_project_name(logdir_key, name)
 
     # How the daemon is reached. The same `bind` goes to the launcher either
     # way (argv in the background, kwargs in the foreground); the launcher —
@@ -1665,6 +1696,13 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Bind this TCP port and serve the UI directly at its root "
              "(direct mode — what containers and Spaces use). Default: none; "
              "projects share the gateway on port 7861 under /p/<project>/.",
+    )
+    p_serve.add_argument(
+        "--name", metavar="NAME",
+        help="Name this project: its label in `nebo projects` and its path on "
+             "the gateway (/p/NAME/). Lowercase letters, digits and hyphens. "
+             "Remembered in the workspace (meta/project.json), so later starts "
+             "use it without the flag. Default: <directory>-<4 hex characters>.",
     )
     p_serve.add_argument(
         "--no-gateway", action="store_true",

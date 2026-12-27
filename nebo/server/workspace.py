@@ -60,8 +60,10 @@ access is all the daemon ever needs.
 from __future__ import annotations
 
 import io
+import json
 import logging
 import os
+import re
 import shutil
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -324,14 +326,66 @@ def served_workspace(workspace: str) -> tuple[str, Optional[Any]]:
 _PROJECT_SLUG_MAX = 32
 
 
-def project_name(workspace: str) -> str:
-    """Human-readable, URL-safe project label: ``<slug>-<key[:4]>``.
+# A project name is one URL path segment (`/p/<name>/` on the gateway).
+_PROJECT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+_PROJECT_META = "meta/project.json"
 
-    The key suffix is unconditional so a project's gateway URL never depends
-    on which same-named project happened to start first.
+
+def valid_project_name(name: object) -> bool:
+    return isinstance(name, str) and bool(_PROJECT_NAME_RE.match(name))
+
+
+def stored_project_name(workspace: str) -> Optional[str]:
+    """The name given to this workspace with `nebo serve --name`, if any.
+
+    It lives in the workspace's ``meta/`` — beside the run tree, outside the
+    disposable cache — so it sticks across restarts and for whoever starts
+    the daemon next. A missing, damaged or invalid file means "no name".
     """
-    import re
+    if is_remote_uri(workspace):
+        return None
+    try:
+        data = json.loads(LocalWorkspace(workspace).read_bytes(_PROJECT_META) or b"null")
+    except (OSError, ValueError):
+        return None
+    name = data.get("name") if isinstance(data, dict) else None
+    return name if valid_project_name(name) else None
 
+
+def check_project_name(workspace: str, name: object) -> None:
+    """Raise unless ``name`` could be remembered for ``workspace``:
+    `ValueError` for a malformed name, `WorkspaceReadOnly` for an archive."""
+    if not valid_project_name(name):
+        raise ValueError(
+            f"invalid project name {name!r}: use lowercase letters, digits "
+            "and hyphens, starting with a letter or digit (at most 48 characters)"
+        )
+    if is_remote_uri(workspace):
+        raise WorkspaceReadOnly(
+            f"{workspace} is a read-only archive, so a project name can't be "
+            "remembered there"
+        )
+
+
+def set_project_name(workspace: str, name: str) -> None:
+    """Remember ``name`` as this workspace's project name."""
+    check_project_name(workspace, name)
+    LocalWorkspace(workspace).commit(
+        [(_PROJECT_META, json.dumps({"name": name}).encode("utf-8"))], []
+    )
+
+
+def project_name(workspace: str) -> str:
+    """The project's label — one URL-safe path segment.
+
+    The name given with `nebo serve --name` if there is one, used bare.
+    Otherwise ``<slug>-<key[:4]>``, derived from the directory: there the key
+    suffix is unconditional, so a project's gateway URL never depends on
+    which same-named project happened to start first.
+    """
+    stored = stored_project_name(workspace)
+    if stored:
+        return stored
     if is_remote_uri(workspace):
         source = parse_hf_uri(workspace).repo_id.rsplit("/", 1)[-1]
     else:

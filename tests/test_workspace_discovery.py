@@ -188,3 +188,59 @@ def test_served_workspace_prefers_exact_then_nested(tmp_path):
         assert found_ws == ws and entry.port == 9001
     finally:
         reg.release()
+
+
+# ─── A project can be given a name, remembered in its workspace ─────────────
+
+import json
+
+from nebo.server.workspace import (
+    WorkspaceError,
+    set_project_name,
+    stored_project_name,
+    valid_project_name,
+)
+
+
+def test_a_set_name_replaces_the_derived_one_and_is_remembered(tmp_path):
+    proj = _project(tmp_path, "My Proj")
+    ws = normalize_workspace(proj / ".nebo")
+    assert project_name(ws) == f"my-proj-{_suffix(ws)}"
+    set_project_name(ws, "vision")
+    assert project_name(ws) == "vision"  # bare: no hash suffix
+    assert stored_project_name(ws) == "vision"
+    # It lives with the workspace's other curation, outside the disposable
+    # cache, so it survives `nebo cache clear` and travels with the project.
+    assert json.loads((proj / ".nebo" / "meta" / "project.json").read_text()) == {"name": "vision"}
+
+
+@pytest.mark.parametrize("name", ["v", "vision", "detr-lr-sweep", "a1", "0x", "a" * 48])
+def test_valid_project_names(name):
+    assert valid_project_name(name)
+
+
+@pytest.mark.parametrize(
+    "name", ["", "Vision", "my proj", "-lead", "under_score", "a/b", "a.b", "é", "a" * 49, None, 7]
+)
+def test_invalid_project_names(name, tmp_path):
+    assert not valid_project_name(name)
+    ws = normalize_workspace(_project(tmp_path, "p") / ".nebo")
+    with pytest.raises(ValueError, match="lowercase"):
+        set_project_name(ws, name)
+    assert stored_project_name(ws) is None
+
+
+@pytest.mark.parametrize("content", ["not json", "[]", '{"name": "Bad Name"}', '{"name": 7}', "{}"])
+def test_a_damaged_or_invalid_stored_name_is_ignored(tmp_path, content):
+    proj = _project(tmp_path, "proj")
+    ws = normalize_workspace(proj / ".nebo")
+    (proj / ".nebo" / "meta").mkdir()
+    (proj / ".nebo" / "meta" / "project.json").write_text(content)
+    assert stored_project_name(ws) is None
+    assert project_name(ws) == f"proj-{_suffix(ws)}"
+
+
+def test_a_name_cannot_be_remembered_in_a_read_only_archive():
+    with pytest.raises(WorkspaceError, match="read-only"):
+        set_project_name("hf://buckets/acme/runs", "vision")
+    assert stored_project_name("hf://buckets/acme/runs") is None

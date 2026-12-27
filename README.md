@@ -236,17 +236,26 @@ Modifiers, composable with any row:
 
 ```mermaid
 graph LR
-    A[Your Python Pipeline] --> B[Nebo SDK<br>@fn, log_text, track, ...]
-    B --> C[Daemon Server<br>FastAPI, one per project]
-    B --> D[Terminal Dashboard<br>Rich]
-    C --> E[CLI<br>nebo]
-    C --> F[MCP Tools<br>Claude]
-    C --> G[Web UI]
+    A["Your Python pipeline"] --> B["Nebo SDK<br>@nb.fn, log_*, track, ..."]
+    B -->|"file mode, the default"| F[(".nebo files<br>one per run")]
+    B -.->|"network mode"| R["Daemon at a URL<br>e.g. a Hugging Face Space"]
+
+    subgraph machine ["Your machine: one daemon per project"]
+        F -->|"watched live"| D["Project daemon<br>FastAPI on a Unix socket"]
+        D --> E["CLI<br>nebo"]
+        D --> M["MCP tools<br>for agents"]
+        D --> G["Gateway<br>localhost:7861"]
+    end
+
+    G -->|"/p/project/"| U["Web UI<br>desktop and phone"]
+    R --> U
 ```
 
-Two execution modes:
+Two ways to log:
 
-- **Local mode** (default): In-process only. No daemon needed.
-- **Server mode**: Events stream to a persistent daemon via HTTP. Use `nebo serve` to start the daemon.
+- **File mode** (default): the SDK writes append-only `.nebo` files into your project. Nothing else has to be running. Start `nebo serve` there whenever you want to watch them live or browse them later.
+- **Network mode**: events go over HTTP to a daemon you name by URL (`nb.init(uri="https://…")`), typically one on another machine such as a Hugging Face Space.
 
-The daemon can run on your laptop, in CI, or on a Hugging Face Space (`nebo deploy`). The same SDK code works against any of them — set `NEBO_CLI_URL` and `NEBO_API_TOKEN` to point at the target. When the daemon enforces auth, every API request must carry the token via the `X-Nebo-Token` header (HTTP) or the `?token=…` query param (browsers / WebSocket).
+Each project gets its own daemon, listening on a Unix socket rather than a port, so any number of projects (and agents) can run side by side. The `nebo` CLI and the MCP tools find the right daemon from the directory you run them in. Browsers go through a small gateway on port 7861: http://localhost:7861 lists the running projects, and each one's UI is at `/p/<project>/` (name it with `nebo serve --name`).
+
+The daemon can run on your laptop, in CI, or on a Hugging Face Space (`nebo deploy`). The same code works against any of them — point the SDK at it with `NEBO_URI`, the CLI with `NEBO_CLI_URL`, and set `NEBO_API_TOKEN`. When the daemon enforces auth, every API request must carry the token via the `X-Nebo-Token` header (HTTP) or the `?token=…` query param (browsers / WebSocket).
