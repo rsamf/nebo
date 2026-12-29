@@ -422,12 +422,18 @@ def gateway_port() -> int:
 def gateway_url() -> Optional[str]:
     """Base URL of the running gateway, or ``None`` if there is none."""
     info = gateway_info()
-    return f"http://localhost:{info['port']}" if info else None
+    if not info:
+        return None
+    # A gateway bound to one interface (a VPN address, say) does not answer
+    # on localhost; one bound to all of them, or to loopback, does.
+    return f"http://{display_host(info.get('host'))}:{info['port']}"
 
 
 def project_ui_url(name: str) -> str:
-    """Where the gateway serves project ``name``'s UI."""
-    return f"http://localhost:{gateway_port()}{PROJECT_PREFIX}{name}/"
+    """Where the gateway serves — or, before one is running, will serve —
+    project ``name``'s UI."""
+    base = gateway_url() or f"http://localhost:{gateway_port()}"
+    return f"{base}{PROJECT_PREFIX}{name}/"
 
 
 class GatewayLock:

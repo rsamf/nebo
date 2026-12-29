@@ -402,3 +402,18 @@ def test_acquire_refuses_a_name_another_workspace_is_using(daemons):
 def test_a_name_is_free_again_once_its_daemon_stops(daemons):
     Registration.acquire(_entry(KEY, "vision")).release()
     Registration.acquire(_entry(KEY2, "vision")).release()
+
+
+@pytest.mark.parametrize("host, shown", [
+    ("localhost", "localhost"),
+    ("0.0.0.0", "localhost"),          # every interface, this machine included
+    ("100.64.0.7", "100.64.0.7"),      # one interface: localhost is not served
+])
+def test_gateway_urls_name_a_host_the_gateway_listens_on(host, shown):
+    lock = registry.GatewayLock.acquire()
+    try:
+        lock.publish(host, 9100)
+        assert registry.gateway_url() == f"http://{shown}:9100"
+        assert registry.project_ui_url("proj-0123") == f"http://{shown}:9100/p/proj-0123/"
+    finally:
+        lock.release()
