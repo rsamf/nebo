@@ -85,11 +85,13 @@ def _daemon_command(bind: dict, log_level: str) -> list[str]:
     return [*args, "--log-level", log_level]
 
 
-def _socket_ui_line(project: str, no_gateway: bool) -> str:
+def _socket_ui_line(project: str, no_gateway: bool, has_token: bool) -> str:
     """The `UI:` line for a socket-mode daemon — making sure the URL it
     prints is actually being served. The gateway exits a minute after the
     last daemon it saw and a daemon may have been started with
-    --no-gateway, so the URL is only printed once a gateway is known up."""
+    --no-gateway, so the URL is only printed once a gateway is known up —
+    and a gateway reachable from other machines serves only projects that
+    have an API token (``has_token``)."""
     from nebo.core import registry
 
     path = f"{registry.PROJECT_PREFIX}{project}/"
@@ -98,11 +100,19 @@ def _socket_ui_line(project: str, no_gateway: bool) -> str:
             "  UI: no gateway started — run `nebo gateway` to open "
             f"{path} in a browser"
         )
-    from nebo.server.gateway import ensure_gateway
+    from nebo.server.gateway import ensure_gateway, is_loopback
 
     ok, detail = ensure_gateway()
     if ok:
-        return f"  UI: {registry.project_ui_url(project)}"
+        url = registry.project_ui_url(project)
+        info = registry.gateway_info()
+        if not has_token and info and not is_loopback(str(info.get("host"))):
+            return (
+                f"  UI: not served at {url} — that gateway is reachable from "
+                "other machines and this project has no API token\n"
+                "      (restart it with `nebo serve --api-token <token>`)"
+            )
+        return f"  UI: {url}"
     # The daemon is still fully usable from the CLI/MCP over its socket;
     # only the browser entry point is missing.
     return (
@@ -115,7 +125,7 @@ def _print_already_running(entry, no_gateway: bool) -> None:
     print(f"Nebo daemon already running for this workspace (PID {entry.pid})")
     print(f"  workspace: {entry.workspace}")
     if entry.socket:
-        print(_socket_ui_line(entry.name, no_gateway))
+        print(_socket_ui_line(entry.name, no_gateway, entry.token_sha256 is not None))
     else:
         print(f"  UI: {entry.ui_url}")
     print("  Stop it with `nebo stop`.")
@@ -367,7 +377,9 @@ def cmd_serve(args: argparse.Namespace) -> None:
         where = f"project {ws_name}"
 
         def ui_line() -> str:
-            return _socket_ui_line(ws_name, no_gateway)
+            return _socket_ui_line(
+                ws_name, no_gateway, bool(os.environ.get("NEBO_API_TOKEN"))
+            )
 
     # Say what the daemon is serving and, for an archive, that it only reads
     # it — otherwise the first refused `nebo groups add` is a surprise.

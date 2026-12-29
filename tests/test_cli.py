@@ -1617,3 +1617,30 @@ def test_gateway_says_what_it_serves_beyond_loopback(monkeypatch, capsys, host, 
         main()
     assert exit_info.value.code == 0
     assert ("only projects that have an API token" in capsys.readouterr().out) is warned
+
+
+@pytest.mark.parametrize("host, token, served", [
+    ("100.64.0.7", None, False),        # beyond this machine, no token: refused there
+    ("100.64.0.7", "nb_t", True),
+    ("localhost", None, True),
+])
+def test_serve_says_when_the_gateway_will_not_serve_the_project(
+    tmp_path, fake_launch, monkeypatch, host, token, served
+):
+    """The gateway serves a project with no token on loopback only, so the
+    `UI:` line must not hand out a link that answers 403."""
+    from nebo.core import registry
+
+    monkeypatch.delenv("NEBO_API_TOKEN", raising=False)
+    lock = registry.GatewayLock.acquire()
+    try:
+        lock.publish(host, 7861)
+        argv = ["serve", "--logdir", _ws(tmp_path), "--no-cache"]
+        out = _run_cli(argv + (["--api-token", token] if token else []))
+    finally:
+        lock.release()  # (serve_env puts back the token cmd_serve exported)
+    ui = next(line for line in out.splitlines() if line.strip().startswith("UI:"))
+    assert ("--api-token <token>" not in out) is served
+    assert ("not served" not in ui) is served
+    if served:
+        assert ui.strip().startswith(f"UI: http://{host}:7861/p/")
