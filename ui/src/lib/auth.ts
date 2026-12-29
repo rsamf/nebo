@@ -16,6 +16,42 @@ import { BASE_PATH } from './base'
 // root (a lone daemon, a Space) the key is unchanged.
 const STORAGE_KEY = BASE_PATH ? `nebo.api_token:${BASE_PATH}` : 'nebo.api_token'
 
+// Behind the gateway there is a second, origin-wide copy: the `nebo_token`
+// cookie, which the gateway's project list reads to decide what to show
+// (nebo/server/gateway.py:TOKEN_COOKIE). One token normally opens all of a
+// user's projects, so it is the fallback when this project has no token of
+// its own saved, and every token entered here is written to it — entering
+// the token once, on the list or in any project, covers the rest. The
+// gateway never forwards the cookie as a credential; the token still
+// reaches the daemon only through the header / query this module adds.
+const GATEWAY_COOKIE = 'nebo_token'
+const COOKIE_MAX_AGE_S = 365 * 24 * 3600
+
+function readGatewayCookie(): string | null {
+  if (!BASE_PATH) return null
+  try {
+    for (const part of document.cookie.split(';')) {
+      const [name, ...rest] = part.trim().split('=')
+      if (name === GATEWAY_COOKIE && rest.length) {
+        return decodeURIComponent(rest.join('=')) || null
+      }
+    }
+  } catch {
+    // Cookies can be denied, or hold something that doesn't decode.
+  }
+  return null
+}
+
+function writeGatewayCookie(token: string): void {
+  if (!BASE_PATH) return
+  try {
+    document.cookie =
+      `${GATEWAY_COOKIE}=${encodeURIComponent(token)}; path=/; max-age=${COOKIE_MAX_AGE_S}; samesite=lax`
+  } catch {
+    // ignore — the per-project copy still works
+  }
+}
+
 let cached: string | null = null
 
 function readUrlToken(): string | null {
@@ -31,19 +67,23 @@ function persist(token: string): void {
     // localStorage can be denied (private browsing, embedded sandbox);
     // we still keep the in-memory copy for the lifetime of the page.
   }
+  writeGatewayCookie(token)
 }
 
 function readPersisted(): string | null {
+  let own: string | null = null
   try {
-    return window.localStorage.getItem(STORAGE_KEY)
+    own = window.localStorage.getItem(STORAGE_KEY)
   } catch {
-    return null
+    // fall through to the gateway's copy
   }
+  return own || readGatewayCookie()
 }
 
 /**
  * Resolve the token in priority order: in-memory cache, URL query
- * (which we then persist + strip from the visible URL), localStorage.
+ * (which we then persist + strip from the visible URL), localStorage,
+ * then — behind the gateway — the origin-wide cookie.
  *
  * The URL strip uses replaceState so back/forward history doesn't
  * keep the token in plaintext URLs, but it's a soft measure — the

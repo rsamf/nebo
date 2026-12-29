@@ -28,6 +28,20 @@ Design constraints, all deliberate:
   ``curl --http2``) is hop-by-hop noise: the header is dropped and the
   request is handled like every other one. Splicing on the mere presence of
   the header would hand the rest of the connection to the first project.
+- **It has no token of its own — a project's token is the gateway's.** The
+  daemons enforce access; the gateway never checks a request it forwards.
+  What it adds is on its own surface, from two facts each daemon publishes
+  in its registry entry (a digest of its token; whether reads need it):
+  the project list — and the names in an ``unknown_project`` reply — omit a
+  read-private project unless its token is presented, and a gateway bound
+  beyond loopback serves only projects that *have* a token (one without
+  gates nothing, writes included). The token arrives as ``X-Nebo-Token``,
+  ``?token=``, or the ``nebo_token`` cookie that ``/?token=…`` sets, and the
+  cookie is read for the gateway's own replies **only**: it is never turned
+  into a header for the daemon. A cookie rides on any request a page on
+  this site can cause (another port on localhost is the same site), so
+  promoting it to a credential would let such a page act with the user's
+  token. The UI reads the cookie itself and sends the token explicitly.
 - **It says what it is.** Every response the gateway generates itself (never
   one it relays) carries ``X-Nebo-Gateway``, which is how the SDK and CLI
   tell "you reached the gateway" from "the daemon said no".
@@ -42,6 +56,7 @@ import argparse
 import asyncio
 import html
 import http
+import ipaddress
 import json
 import re
 import signal
@@ -51,6 +66,7 @@ import sys
 import time
 from dataclasses import dataclass
 from typing import Optional
+from urllib.parse import parse_qs, quote, unquote
 
 from nebo.core import registry
 
@@ -71,6 +87,36 @@ _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 _HOP_HEADERS = {"connection", "keep-alive", "proxy-connection", "x-forwarded-prefix"}
 # Dropped too unless the request is a WebSocket handshake.
 _UPGRADE_HEADERS = {"upgrade", "http2-settings"}
+# Where a browser keeps the token for the project list. Readable by scripts
+# on purpose: the UI sends it to daemons itself (ui/src/lib/auth.ts).
+TOKEN_COOKIE = "nebo_token"
+_COOKIE_MAX_AGE_S = 365 * 24 * 3600
+
+
+def is_loopback(host: str) -> bool:
+    """Whether a bind address is reachable from this machine only. An
+    unresolved hostname is assumed not to be."""
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _cookie_token(headers: dict[str, str]) -> Optional[str]:
+    for part in headers.get("cookie", "").split(";"):
+        name, _, value = part.strip().partition("=")
+        if name == TOKEN_COOKIE and value:
+            return unquote(value)
+    return None
+
+
+def _token_cookie(token: str) -> str:
+    """The Set-Cookie value that remembers ``token`` — or, for an empty
+    one, forgets it."""
+    age = _COOKIE_MAX_AGE_S if token else 0
+    return f"{TOKEN_COOKIE}={quote(token, safe='')}; Path=/; Max-Age={age}; SameSite=Lax"
 
 
 def _parse_head(head: bytes) -> tuple[str, list[str], dict[str, str]]:
@@ -102,7 +148,21 @@ def _hostname(host_header: str) -> str:
     return host.rsplit(":", 1)[0] if ":" in host else host
 
 
-def _index_page(entries: list[registry.Entry], host_header: str) -> bytes:
+def _index_page(
+    entries: list[registry.Entry],
+    host_header: str,
+    *,
+    token: Optional[str] = None,
+    locked: bool = False,
+    withheld: bool = False,
+    remembered: bool = False,
+) -> bytes:
+    """The project list. ``token`` is what the request presented: a project
+    that has a token shows where it lives on disk only to someone holding
+    it (as its ``/health`` does). ``locked``: some project needs a token this request
+    didn't present, so offer somewhere to enter one. ``withheld``: some
+    project has no token and this gateway is not serving it. ``remembered``:
+    the browser sent a token cookie, so offer to drop it."""
     rows = []
     for e in entries:
         if e.socket:
@@ -111,19 +171,55 @@ def _index_page(entries: list[registry.Entry], host_header: str) -> bytes:
             # A direct-TCP daemon serves its own UI; link to it on whatever
             # hostname the browser used to reach us.
             href = f"http://{_hostname(host_header) or 'localhost'}:{e.port}/"
+        where = e.workspace if not e.token_sha256 or e.accepts(token) else ""
         rows.append(
             f'<a class="p" href="{html.escape(href, quote=True)}">'
             f'<b>{html.escape(e.name)}</b>'
-            f'<span>{html.escape(e.workspace)}</span></a>'
+            f'<span>{html.escape(where)}</span></a>'
         )
-    body = "\n".join(rows) or (
-        '<p class="empty">No nebo daemons are running.<br>'
-        "Start one with <code>nebo serve</code> in a project directory.</p>"
-    )
+    body = "\n".join(rows)
+    if not (rows or locked or withheld):
+        body = (
+            '<p class="empty">No nebo daemons are running.<br>'
+            "Start one with <code>nebo serve</code> in a project directory.</p>"
+        )
+    refresh = '<meta http-equiv="refresh" content="5">'
+    if locked:
+        prompt = (
+            "Some projects need a different API token." if remembered
+            else "Some projects need an API token."
+        )
+        body += (
+            '\n<form class="t" method="get" action="/">'
+            f'<label for="token">{prompt}</label>'
+            '<div><input id="token" name="token" type="password" required '
+            'autocomplete="current-password" placeholder="nb_…">'
+            "<button>Show</button></div></form>"
+        )
+        # A timed reload would wipe a half-typed token.
+        refresh = (
+            "<script>setInterval(function(){var t=document.getElementById('token');"
+            "if(document.activeElement!==t&&!t.value)location.reload()},5000)</script>"
+        )
+    if withheld:
+        body += (
+            '\n<p class="note">Projects with no API token are served on '
+            "localhost only. Start one with <code>nebo serve --api-token …</code> "
+            "to reach it here.</p>"
+        )
+    if remembered:
+        # The UI keeps its own copy per project in localStorage (same
+        # origin), so forgetting means dropping those too.
+        body += (
+            '\n<p class="note"><a href="/?token=" onclick="'
+            "for(var k of Object.keys(localStorage))"
+            "if(k.indexOf('nebo.api_token')===0)localStorage.removeItem(k)"
+            '">Forget the token on this device</a></p>'
+        )
     page = f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="refresh" content="5">
+{refresh}
 <title>nebo projects</title>
 <style>
 :root {{ color-scheme: light dark; }}
@@ -135,6 +231,15 @@ a.p:hover, a.p:focus {{ border-color: #888; }}
 a.p b {{ display: block; }}
 a.p span {{ display: block; font: 12px ui-monospace, monospace; opacity: .65; overflow-wrap: anywhere; }}
 .empty {{ opacity: .7; }}
+form.t {{ margin: 1rem 0 0; }}
+form.t label {{ display: block; margin: 0 0 .4rem; }}
+form.t div {{ display: flex; gap: .5rem; }}
+form.t input {{ flex: 1; min-width: 0; font: inherit; padding: .5rem .7rem;
+  border: 1px solid #8886; border-radius: .5rem; background: transparent; color: inherit; }}
+form.t button {{ font: inherit; padding: .5rem 1rem; border: 1px solid #8886;
+  border-radius: .5rem; background: transparent; color: inherit; }}
+.note {{ font-size: .85rem; opacity: .7; }}
+.note a {{ color: inherit; }}
 code {{ font: 14px ui-monospace, monospace; }}
 </style></head><body>
 <h1>nebo projects</h1>
@@ -202,6 +307,8 @@ class Gateway:
     def __init__(self, host: str = "localhost", port: Optional[int] = None) -> None:
         self.host = host
         self.port = registry.gateway_port() if port is None else port
+        # Bound to this machine only: projects with no token are served too.
+        self.local = is_loopback(host)
         self._server: Optional[asyncio.AbstractServer] = None
         self._lock: Optional[registry.GatewayLock] = None
         self._tasks: set[asyncio.Task] = set()
@@ -300,6 +407,40 @@ class Gateway:
             method, path, f"?{query}" if query else "", version, header_lines, headers
         )
 
+    def _serves(self, entry: registry.Entry) -> bool:
+        """Whether this gateway offers ``entry`` at all. A project with no
+        token gates nothing, so it stays on this machine."""
+        return self.local or entry.token_sha256 is not None
+
+    def _visible(self, token: Optional[str]) -> tuple[list[registry.Entry], bool, bool]:
+        """The live projects someone presenting ``token`` may be shown, and
+        whether any was left out for wanting a token (``locked``) or for
+        having none (``withheld``)."""
+        live = registry.list_live()
+        served = [e for e in live if self._serves(e)]
+        shown = [e for e in served if e.readable_with(token)]
+        return shown, len(shown) < len(served), len(served) < len(live)
+
+    async def _index(self, client: _Client, request: _Request) -> None:
+        headers = request.headers
+        query = parse_qs(request.query[1:], keep_blank_values=True)
+        if "token" in query:
+            # The token form, or a link someone was sent. Remember it and
+            # get it out of the address bar; it is not checked here — which
+            # projects it opens is the list's business.
+            await client.reply(303, b"", "text/plain", {
+                "Location": "/", "Set-Cookie": _token_cookie(query["token"][-1]),
+            })
+            return
+        cookie = _cookie_token(headers)
+        token = headers.get("x-nebo-token") or cookie
+        shown, locked, withheld = self._visible(token)
+        page = _index_page(
+            shown, headers.get("host", ""), token=token,
+            locked=locked, withheld=withheld, remembered=cookie is not None,
+        )
+        await client.reply(200, page, "text/html; charset=utf-8")
+
     def _rescan(self) -> None:
         self._names = {e.name: e.key for e in registry.list_live() if e.socket}
 
@@ -322,8 +463,7 @@ class Gateway:
         otherwise answers it here and returns ``None``."""
         path = request.path
         if path == "/":
-            page = _index_page(registry.list_live(), request.headers.get("host", ""))
-            await client.reply(200, page, "text/html; charset=utf-8")
+            await self._index(client, request)
             return None
         if not path.startswith(PREFIX):
             await client.json(404, {
@@ -350,8 +490,25 @@ class Gateway:
             entry = None
             self._rescan()
         if entry is None:
+            headers = request.headers
+            token = (
+                headers.get("x-nebo-token")
+                or (parse_qs(request.query[1:]).get("token") or [None])[-1]
+                or _cookie_token(headers)
+            )
             await client.json(404, {
-                "error": "unknown_project", "projects": sorted(self._names),
+                "error": "unknown_project",
+                "projects": sorted(e.name for e in self._visible(token)[0] if e.socket),
+            })
+            return None
+        if not self._serves(entry):
+            await client.json(403, {
+                "error": "project_has_no_token",
+                "detail": (
+                    f"project '{name}' has no API token, so this gateway serves "
+                    "it on localhost only — restart it with "
+                    "`nebo serve --api-token <token>` to reach it from here"
+                ),
             })
             return None
         return name, rest, entry

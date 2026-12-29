@@ -286,7 +286,8 @@ accept network runs, pick one:
 .. option:: --api-token <token>
 
     Require this token on API requests via the ``X-Nebo-Token`` header
-    or ``?token=`` query parameter. Sets ``NEBO_API_TOKEN``.
+    or ``?token=`` query parameter. Sets ``NEBO_API_TOKEN``. The gateway
+    honors the same token — see `One token`_.
 
 .. option:: --read <public|private>
 
@@ -414,8 +415,9 @@ last daemon stops.
 
     Interface to bind (default: ``localhost``). ``--host 0.0.0.0`` lets
     another device — a phone on the same network — open your projects.
-    **This exposes every running project on that network**; set
-    ``--api-token`` on daemons that shouldn't be readable.
+    Bound beyond localhost, the gateway serves **only projects that have
+    an API token**; one started without ``--api-token`` gets a ``403``
+    and is left off the list. See `One token`_.
 
 .. option:: --port <port>
 
@@ -441,6 +443,43 @@ normally listen on a Unix socket there. Three things follow:
 A daemon started with ``--port`` skips all of this and serves directly on
 that port, exactly as before — the right shape for a container or a
 published Space.
+
+One token
+~~~~~~~~~
+
+The gateway has no token of its own: **a project's API token is also its
+token on the gateway.** Set one token for everything you run —
+
+.. code-block:: bash
+
+    export NEBO_API_TOKEN=nb_...        # in your shell profile
+    nebo serve --read private           # every project you start uses it
+
+— and the daemon, the CLI, the MCP bridge, the SDK's network mode and the
+gateway all use that one value. What it controls is the daemon's own
+``--read`` / ``--write`` modes, unchanged; on top of that the gateway:
+
+* **lists a project only to someone who may read it.** A ``--read
+  private`` project is missing from ``http://localhost:7861/`` (and from
+  the names in an unknown-project error) until its token is presented.
+  The page has a field for it; ``/?token=<token>`` does the same from a
+  link, and scripts send ``X-Nebo-Token``. A project whose reads are
+  public is listed for everyone, without its path on disk.
+* **asks for the token once per browser.** The list remembers it in a
+  cookie that each project's UI also reads, and a token entered in a
+  project's own sign-in prompt is shared back — so one entry opens the
+  list and every project that uses that token. *Forget the token on this
+  device* on the list page clears it.
+* **serves only token-protected projects beyond localhost** (``nebo
+  gateway --host 0.0.0.0``). A project with no token gates nothing —
+  writes included — so it stays reachable on this machine only.
+
+Projects may still be given different tokens (``nebo serve --api-token``
+per project); each token then opens the projects that use it.
+
+The cookie is never treated as a credential for a project's API: the
+gateway forwards requests untouched, and a daemon accepts a token only
+from the ``X-Nebo-Token`` header or ``?token=``.
 
 nebo load
 =========

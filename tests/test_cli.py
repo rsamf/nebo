@@ -1605,3 +1605,15 @@ def test_serve_name_is_refused_for_a_bucket_workspace(fake_launch):
     )
     assert code == 2 and "read-only" in err
     assert fake_launch["uvicorn"] == []
+
+
+@pytest.mark.parametrize("host, warned", [("0.0.0.0", True), ("localhost", False), ("127.0.0.1", False)])
+def test_gateway_says_what_it_serves_beyond_loopback(monkeypatch, capsys, host, warned):
+    from nebo.server import gateway
+
+    monkeypatch.setattr(gateway, "run", lambda host, port: 0)
+    monkeypatch.setattr(sys, "argv", ["nebo", "gateway", "--host", host, "--port", "17999"])
+    with pytest.raises(SystemExit) as exit_info:
+        main()
+    assert exit_info.value.code == 0
+    assert ("only projects that have an API token" in capsys.readouterr().out) is warned

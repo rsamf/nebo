@@ -677,6 +677,12 @@ def cmd_gateway(args: argparse.Namespace) -> None:
     host = args.host or "localhost"
     port = args.port if args.port is not None else registry.gateway_port()
     print(f"Nebo gateway on http://{host}:{port}/")
+    if not gateway.is_loopback(host):
+        print(
+            "Reachable from other machines: only projects that have an API token "
+            "are served here\n(nebo serve --api-token <token>; add --read private "
+            "to require it for reading too)."
+        )
     print("Press Ctrl+C to stop.\n")
     sys.exit(gateway.run(host, port))
 

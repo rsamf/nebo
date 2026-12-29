@@ -20,6 +20,7 @@ daemon from a different nebo version (so ``Entry.from_json`` is lenient).
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import re
@@ -259,6 +260,11 @@ class Entry:
     socket: Optional[str] = None
     port: Optional[int] = None
     host: Optional[str] = None
+    # Access, for the gateway (see `nebo.core.access`): a digest of the
+    # daemon's API token (None: it has none, and gates nothing) and whether
+    # reads need that token.
+    token_sha256: Optional[str] = None
+    read_private: bool = False
 
     @classmethod
     def from_json(cls, data: Any) -> Optional["Entry"]:
@@ -272,6 +278,18 @@ class Entry:
             return cls(**{k: v for k, v in data.items() if k in known})
         except TypeError:
             return None
+
+    def accepts(self, token: Optional[str]) -> bool:
+        """Whether ``token`` is this daemon's API token."""
+        if not (token and self.token_sha256):
+            return False
+        from nebo.core.access import token_digest
+
+        return hmac.compare_digest(token_digest(token), self.token_sha256)
+
+    def readable_with(self, token: Optional[str]) -> bool:
+        """Whether someone presenting ``token`` may read this project."""
+        return not (self.token_sha256 and self.read_private) or self.accepts(token)
 
     @property
     def address(self) -> str:

@@ -53,6 +53,7 @@ def run_daemon(
     or on TCP (``host``/``port``) until stopped; return an exit status."""
     import uvicorn
 
+    from nebo.core import access
     from nebo.core.registry import Entry, Registration, RegistryError
     from nebo.server.workspace import normalize_workspace, project_name, workspace_key
 
@@ -60,6 +61,7 @@ def run_daemon(
     logdir = os.environ.get("NEBO_LOGDIR")
     if logdir:
         workspace = normalize_workspace(logdir)
+        gates = access.from_env()
         try:
             registration = Registration.acquire(Entry(
                 key=workspace_key(workspace),
@@ -69,6 +71,8 @@ def run_daemon(
                 socket=uds,
                 port=None if uds else port,
                 host=None if uds else host,
+                token_sha256=access.token_digest(gates.token) if gates.token else None,
+                read_private=gates.read_private,
             ))
         except RegistryError as e:
             return _fail(e)

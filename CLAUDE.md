@@ -293,7 +293,39 @@ key, three consumers (cache db, registry, discovery). Don't invent a second.
   `base: './'`, so one bundle serves at `/` and under the gateway. REST, media
   URLs, the WebSocket and copied embed links must all go through it. Behind
   the gateway all projects share localStorage, so the API token is keyed by
-  mount path; layout keys are deliberately shared.
+  mount path (with the gateway's origin-wide cookie as the fallback — next
+  bullet); layout keys are deliberately shared.
+- **One token: the gateway has none of its own.** A project's API token
+  (`NEBO_API_TOKEN` + `NEBO_READ_MODE`/`NEBO_WRITE_MODE`, read in exactly one
+  place — `nebo/core/access.py:from_env`, used by the daemon and the
+  launcher) is also its token on the gateway. The launcher publishes two
+  facts in the registry `Entry` — `token_sha256` (a digest, never the token)
+  and `read_private` — and the gateway decides from those alone
+  (`Entry.readable_with` / `Entry.accepts`), with no request to the daemon
+  and no secret of its own, so there is no start-order problem and nothing
+  for a user to keep in sync. **The daemons still enforce access; the
+  gateway never checks a request it forwards.** What it adds is on its own
+  surface: the project list and the `unknown_project` names omit a
+  read-private project unless its token is presented (`X-Nebo-Token`,
+  `?token=`, or the `nebo_token` cookie that `/?token=…` sets via a 303); a
+  project with a token shows its workspace path only to a token holder (as
+  `/health` does); and a gateway bound beyond loopback (`Gateway.local` is
+  False) serves only projects that *have* a token — `403
+  project_has_no_token` otherwise, since a tokenless daemon gates nothing,
+  writes included. An entry from an older nebo has no digest and so counts
+  as tokenless (fails closed off-loopback).
+  **The cookie is never promoted to a credential** — the gateway does not
+  turn it into `X-Nebo-Token` for the daemon. A cookie rides on any request
+  a same-site page can cause, and every other port on localhost is the same
+  site, so injecting it would let such a page write (and open the
+  WebSocket) with the user's token. Instead the cookie is script-readable
+  on purpose and `ui/src/lib/auth.ts` reads it as the fallback behind the
+  per-mount localStorage copy, sending the token explicitly as before; it
+  also writes every token it is given to the cookie, so the token is
+  entered once per browser whether on the list or in a project. "Forget
+  the token" on the list clears the cookie and the UI's localStorage
+  copies. Don't add header injection, an HttpOnly cookie (the UI could no
+  longer read it), or a separate gateway token.
 - **The gateway is not a daemon, and says so.** Every response the gateway
   generates itself — never one it relays — carries the `X-Nebo-Gateway`
   header (`registry.GATEWAY_HEADER`), set in the one place it writes replies
@@ -840,7 +872,7 @@ Smoothed values are rendered, not persisted: raw entries in the store remain unt
 
 ### Package layout
 
-- `nebo/core/` — decorators, DAG builder, session state, `DaemonClient`, config, tracker, `.nebo` file format, `groups.py` (`validate_group_path` — shared SDK/daemon group-path validation), `refs.py` (`parse_ref`/`format_ref` for canonical `nebo://` references; TS twin at `ui/src/lib/refs.ts` — keep in lockstep), `registry.py` (flock-held per-workspace daemon registry + the gateway's lock) and `unixhttp.py` (`unix://` URLs, HTTP over Unix sockets) — both stdlib-only.
+- `nebo/core/` — decorators, DAG builder, session state, `DaemonClient`, config, tracker, `.nebo` file format, `groups.py` (`validate_group_path` — shared SDK/daemon group-path validation), `refs.py` (`parse_ref`/`format_ref` for canonical `nebo://` references; TS twin at `ui/src/lib/refs.ts` — keep in lockstep), `registry.py` (flock-held per-workspace daemon registry + the gateway's lock), `unixhttp.py` (`unix://` URLs, HTTP over Unix sockets) and `access.py` (a daemon's API-token settings, read from the environment once, plus the token digest the registry stores) — all stdlib-only.
 - `nebo/logging/` — user-facing `log`/`log_line`/`log_bar`/`log_pie`/`log_scatter`/`log_histogram`/`log_image`/`log_audio`/`log_body_model`/`log_body_transform`/`md`, plus the serializer/queue that batches events to the daemon, `bodies.py` (`BodyModelRef` + pose normalization for the action modality), and `png.py` (pure-stdlib numpy+zlib PNG encoder — see the Pillow convention below).
 - `nebo/labels.py` — public dataclasses (`Points`, `Boxes`, `Circles`, `Polygons`, `Bitmasks`) for `nb.log_image` overlays. Re-exported as `nb.labels`.
 - `nebo/server/` — `daemon.py` (FastAPI app, created via `create_daemon_app` factory), `workspace.py` (`--logdir` backends: writable `LocalWorkspace` / read-only `HFWorkspace`, `normalize_workspace`, `parse_hf_uri`, `read_frame_bytes` — the sole owner of what a logdir string means), `cache.py` (`RunCache` write-behind SQLite cache, `MediaLRU`, `media_id_for`, cache-path/sweep helpers), `watcher.py` (workspace watcher with persisted offsets + shallow header-only registration), `tree.py` (`TreeStore` — run-tree groups/placements/docs over `meta/tree.json`), `gateway.py` (the stdlib browser gateway fronting every socket daemon on port 7861 — never imports the web stack), `runner.py` (vestigial subprocess manager), `protocol.py` (`MessageType` enum + `decode_batch`).

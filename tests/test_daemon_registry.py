@@ -268,3 +268,41 @@ def test_launcher_refuses_a_name_in_use(logdir, served, capsys):
         other.release()
     assert status == launch.STARTUP_FAILURE and served["runs"] == 0
     assert "'vision' is already used" in capsys.readouterr().err
+
+
+def test_launcher_registers_the_token_digest_and_read_mode(logdir, served, monkeypatch):
+    """The gateway decides what to list from the registry alone, so the entry
+    says whether the project has a token and whether reads need it — as a
+    digest, never the token."""
+    from nebo.core.access import token_digest
+
+    monkeypatch.setenv("NEBO_API_TOKEN", "nb_t0ken")
+    monkeypatch.setenv("NEBO_READ_MODE", "Private")
+    sock = str(registry.socket_path(workspace_key(logdir)))
+    assert launch.run_daemon(uds=sock) == 0
+    (entry,) = served["live"]
+    assert entry.token_sha256 == token_digest("nb_t0ken") and entry.read_private
+    assert entry.readable_with("nb_t0ken") and not entry.readable_with(None)
+
+
+def test_launcher_registers_no_token_by_default(logdir, served, monkeypatch):
+    monkeypatch.delenv("NEBO_API_TOKEN", raising=False)
+    monkeypatch.setenv("NEBO_READ_MODE", "private")  # means nothing without a token
+    sock = str(registry.socket_path(workspace_key(logdir)))
+    assert launch.run_daemon(uds=sock) == 0
+    (entry,) = served["live"]
+    assert entry.token_sha256 is None and entry.read_private is False
+
+
+def test_access_from_env(monkeypatch):
+    from nebo.core import access
+
+    monkeypatch.delenv("NEBO_API_TOKEN", raising=False)
+    monkeypatch.delenv("NEBO_READ_MODE", raising=False)
+    monkeypatch.delenv("NEBO_WRITE_MODE", raising=False)
+    assert access.from_env() == access.Access(None, False, False)
+    monkeypatch.setenv("NEBO_API_TOKEN", "t")
+    assert access.from_env() == access.Access("t", False, True)  # the defaults
+    monkeypatch.setenv("NEBO_READ_MODE", "PRIVATE")
+    monkeypatch.setenv("NEBO_WRITE_MODE", "public")
+    assert access.from_env() == access.Access("t", True, False)

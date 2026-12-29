@@ -2094,9 +2094,14 @@ def create_daemon_app(state: DaemonState | None = None, port: int | None = None)
     # external healthchecks and the iframe bootstrap HTML keep working.
     # Without NEBO_API_TOKEN set, both gates are open regardless of
     # mode — preserves the local-dev "no auth needed" workflow.
-    expected_token = os.environ.get("NEBO_API_TOKEN")
-    _read_private = os.environ.get("NEBO_READ_MODE", "public").lower() == "private"
-    _write_private = os.environ.get("NEBO_WRITE_MODE", "private").lower() == "private"
+    # The launcher publishes the same settings to the registry for the
+    # gateway, so they are read in one place: `nebo.core.access`.
+    from nebo.core import access
+
+    _gates = access.from_env()
+    expected_token = _gates.token
+    _read_private = _gates.read_private
+    _write_private = _gates.write_private
     _GATED_PREFIXES = (
         "/events", "/ingest", "/run", "/runs",
         "/text", "/loggables", "/load",

@@ -257,6 +257,29 @@ def test_entry_from_json_rejects_missing_required():
     assert Entry.from_json("nonsense") is None
 
 
+def test_entry_from_another_version_has_no_token():
+    e = Entry.from_json({"key": KEY, "name": "n", "workspace": "/w", "pid": 7})
+    assert e.token_sha256 is None and e.read_private is False
+    assert e.readable_with(None)
+
+
+def test_entry_readable_with():
+    from nebo.core.access import token_digest
+
+    digest = token_digest("nb_t")
+    assert digest != "nb_t" and len(digest) == 64  # the entry never holds the token
+    base = dict(key=KEY, name="n", workspace="/w", pid=1)
+    no_token = Entry(**base)
+    read_public = Entry(**base, token_sha256=digest)
+    read_private = Entry(**base, token_sha256=digest, read_private=True)
+    assert no_token.readable_with(None) and read_public.readable_with(None)
+    assert not read_private.readable_with(None)
+    assert not read_private.readable_with("nb_wrong")
+    assert read_private.readable_with("nb_t")
+    assert read_public.accepts("nb_t") and not read_public.accepts("nb_wrong")
+    assert not read_public.accepts(None) and not no_token.accepts("nb_t")
+
+
 def test_port_entry_address():
     e = Entry(key=KEY, name="n", workspace="/w", pid=1, port=9001, host="0.0.0.0")
     assert e.address == "http://localhost:9001"

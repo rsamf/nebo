@@ -15,6 +15,7 @@ import time
 import pytest
 
 from nebo.core import registry
+from nebo.core.access import token_digest
 from nebo.core.registry import Entry, GatewayRunningError, Registration
 from nebo.server import gateway as gw_mod
 from nebo.server.gateway import Gateway, ensure_gateway, serve_gateway
@@ -103,13 +104,17 @@ async def running_gateway(**kw):
 
 
 @contextlib.asynccontextmanager
-async def project(name: str, key: str, **upstream_kw):
+async def project(name: str, key: str, *, token=None, read_private=False, **upstream_kw):
+    """A fake project daemon, registered. ``token`` gives it an API token
+    (writes need it); ``read_private`` makes reads need it too."""
     sock = registry.socket_path(key)
     up = Upstream(**upstream_kw)
     await up.start(sock)
     reg = Registration.acquire(Entry(
         key=key, name=name, workspace=f"/w/{name}/.nebo", pid=os.getpid(),
         socket=str(sock),
+        token_sha256=token_digest(token) if token else None,
+        read_private=read_private,
     ))
     try:
         yield up
@@ -563,3 +568,117 @@ async def test_own_replies_carry_the_gateway_header_and_relayed_ones_do_not():
     assert [parse(r)[0] for r in own] == [200, 404, 308, 404, 502]
     assert all(parse(r)[1][marker] == "1" for r in own)
     assert parse(relayed)[0] == 200 and marker not in parse(relayed)[1]
+
+
+# ── Access: the gateway honors each project's own token ───────────────────
+
+TOKEN = "nb_secret"
+
+
+async def _index(gw, extra: str = "") -> str:
+    status, _, body = parse(await roundtrip(gw.port, get("/", extra)))
+    assert status == 200
+    return body.decode()
+
+
+@pytest.mark.asyncio
+async def test_index_hides_a_read_private_project_until_its_token_is_shown():
+    async with running_gateway() as gw, project("open-aaaa", KEY_A), \
+            project("locked-bbbb", KEY_B, token=TOKEN, read_private=True):
+        anon = await _index(gw)
+        wrong = await _index(gw, "X-Nebo-Token: nb_wrong\r\n")
+        by_header = await _index(gw, f"X-Nebo-Token: {TOKEN}\r\n")
+        by_cookie = await _index(gw, f"Cookie: theme=dark; nebo_token={TOKEN}\r\n")
+    for page in (anon, wrong):
+        assert "open-aaaa" in page
+        assert "locked-bbbb" not in page  # neither its name nor its path
+        assert 'name="token"' in page  # somewhere to enter one
+    for page in (by_header, by_cookie):
+        assert 'href="/p/open-aaaa/"' in page and 'href="/p/locked-bbbb/"' in page
+        assert 'name="token"' not in page
+
+
+@pytest.mark.asyncio
+async def test_index_lists_a_token_project_whose_reads_are_public():
+    """A token alone gates writes (the default); anyone may read, so anyone
+    may see it listed."""
+    async with running_gateway() as gw, project("shown-aaaa", KEY_A, token=TOKEN):
+        page = await _index(gw)
+        owner = await _index(gw, f"X-Nebo-Token: {TOKEN}\r\n")
+    assert 'href="/p/shown-aaaa/"' in page and 'name="token"' not in page
+    # ...but where it lives on disk is for the token's holder, as on /health.
+    assert "/w/shown-aaaa" not in page and "/w/shown-aaaa/.nebo" in owner
+
+
+@pytest.mark.asyncio
+async def test_forgetting_the_token_also_clears_the_copies_the_ui_saved():
+    async with running_gateway() as gw:
+        page = await _index(gw, f"Cookie: nebo_token={TOKEN}\r\n")
+    assert 'href="/?token="' in page and "localStorage.removeItem" in page
+
+
+@pytest.mark.asyncio
+async def test_a_token_in_the_index_query_becomes_a_cookie():
+    async with running_gateway() as gw, project("locked-aaaa", KEY_A, token="a b;c", read_private=True):
+        status, headers, _ = parse(await roundtrip(gw.port, get("/?token=a%20b%3Bc")))
+        cookie = headers["set-cookie"]
+        page = await _index(gw, f"Cookie: {cookie.split(';', 1)[0]}\r\n")
+    assert status == 303 and headers["location"] == "/"  # the token leaves the URL
+    assert cookie.startswith("nebo_token=a%20b%3Bc;")
+    assert "Path=/" in cookie and "SameSite=Lax" in cookie
+    assert "locked-aaaa" in page
+
+
+@pytest.mark.asyncio
+async def test_an_empty_token_forgets_the_cookie():
+    async with running_gateway() as gw:
+        status, headers, _ = parse(await roundtrip(gw.port, get("/?token=")))
+    assert status == 303
+    assert headers["set-cookie"].startswith("nebo_token=;") and "Max-Age=0" in headers["set-cookie"]
+
+
+@pytest.mark.asyncio
+async def test_the_cookie_is_never_turned_into_a_credential():
+    """A cookie rides on any request a page on this site makes, so the
+    gateway uses it for its own project list only. The daemon is shown a
+    token only when the client sent one on purpose — as a header or in the
+    query — or a forged cross-origin request would be authenticated."""
+    async with running_gateway() as gw, project("locked-aaaa", KEY_A, token=TOKEN, read_private=True) as up:
+        await roundtrip(gw.port, get("/p/locked-aaaa/runs", f"Cookie: nebo_token={TOKEN}\r\n"))
+        await roundtrip(gw.port, get("/p/locked-aaaa/runs?token=q", "X-Nebo-Token: h\r\n"))
+    cookie_only, explicit = up.requests
+    assert "x-nebo-token" not in cookie_only["headers"] and "token" not in cookie_only["target"]
+    assert explicit["headers"]["x-nebo-token"] == "h" and explicit["target"] == "/runs?token=q"
+
+
+@pytest.mark.asyncio
+async def test_beyond_loopback_only_projects_with_a_token_are_served():
+    """A project with no token gates nothing. That is fine on this machine;
+    on a network it would hand every reader write access too."""
+    gw = Gateway("0.0.0.0", 0)
+    await gw.start()
+    try:
+        async with project("open-aaaa", KEY_A) as open_up, \
+                project("guarded-bbbb", KEY_B, token=TOKEN) as guarded_up:
+            page = await _index(gw)
+            refused = parse(await roundtrip(gw.port, get("/p/open-aaaa/runs")))
+            served = parse(await roundtrip(gw.port, get("/p/guarded-bbbb/runs")))
+    finally:
+        await gw.stop()
+    assert "guarded-bbbb" in page and "open-aaaa" not in page
+    status, headers, body = refused
+    assert status == 403 and json.loads(body)["error"] == "project_has_no_token"
+    assert "--api-token" in json.loads(body)["detail"]
+    assert registry.GATEWAY_HEADER.lower() in headers
+    assert open_up.requests == []
+    assert served[0] == 200 and len(guarded_up.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_unknown_project_reply_does_not_name_a_locked_project():
+    async with running_gateway() as gw, project("open-aaaa", KEY_A), \
+            project("locked-bbbb", KEY_B, token=TOKEN, read_private=True):
+        anon = parse(await roundtrip(gw.port, get("/p/nope/runs")))
+        known = parse(await roundtrip(gw.port, get(f"/p/nope/runs?token={TOKEN}")))
+    assert anon[0] == 404 and json.loads(anon[2])["projects"] == ["open-aaaa"]
+    assert json.loads(known[2])["projects"] == ["locked-bbbb", "open-aaaa"]
