@@ -26,6 +26,9 @@ from typing import Optional
 _READY_STAGES = {"RUNNING"}
 # Stages that mean we should stop waiting and surface the failure.
 _FATAL_STAGES = {"BUILD_ERROR", "RUNTIME_ERROR", "CONFIG_ERROR", "NO_APP_FILE"}
+# A paused Space ignores pushes: nothing rebuilds and nothing wakes it, so it
+# has to be restarted explicitly or the wait below can only time out.
+_PAUSED_STAGES = {"PAUSED"}
 
 
 def _probe_health(space_url: str, timeout_s: float = 5.0) -> bool:
@@ -60,9 +63,13 @@ def _wait_for_space_ready(
     RUNNING, then confirm /health responds. If no transition is seen
     within `grace_s` we assume the upload didn't trigger a rebuild
     (identical files) and fall back to the /health probe alone.
+
+    A paused Space is restarted (once): deploying to it means wanting it
+    served, and a push alone leaves it paused forever.
     """
     start = time.monotonic()
     saw_rebuild = False
+    restarted = False
     while True:
         elapsed = time.monotonic() - start
         if elapsed > timeout_s:
@@ -86,7 +93,19 @@ def _wait_for_space_ready(
                 f"Check the build logs at https://huggingface.co/spaces/{space_id}"
             )
 
-        if stage not in _READY_STAGES:
+        if stage in _PAUSED_STAGES and not restarted:
+            print("  Space is paused — a push does not wake it; restarting it.")
+            try:
+                api.restart_space(repo_id=space_id)
+            except Exception as e:
+                raise RuntimeError(
+                    f"Space {space_id} is paused and could not be restarted ({e}). "
+                    f"Restart it at https://huggingface.co/spaces/{space_id}"
+                ) from e
+            restarted = True
+            saw_rebuild = True
+
+        elif stage not in _READY_STAGES:
             if not saw_rebuild:
                 print(f"  Space stage: {stage} (rebuilding...)")
             saw_rebuild = True

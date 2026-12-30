@@ -179,3 +179,64 @@ def test_logdir_deploy_points_the_space_at_the_bucket() -> None:
     for bad in ("/var/lib/nebo", "hf://buckets/acme", "hf://buckets/a/b@rev"):
         with pytest.raises(SystemExit):
             run(logdir=bad)
+
+
+# ── Waiting for the Space ──────────────────────────────────────────────────
+
+
+class _Runtime:
+    """A Space whose stage advances one step per poll."""
+
+    def __init__(self, stages: list[str], restart_error: Exception | None = None) -> None:
+        self.stages = stages
+        self.restarted: list[str] = []
+        self.restart_error = restart_error
+
+    def get_space_runtime(self, repo_id: str):
+        from types import SimpleNamespace
+
+        stage = self.stages.pop(0) if len(self.stages) > 1 else self.stages[0]
+        return SimpleNamespace(stage=stage)
+
+    def restart_space(self, repo_id: str, **kwargs) -> None:
+        if self.restart_error is not None:
+            raise self.restart_error
+        self.restarted.append(repo_id)
+
+
+@pytest.fixture
+def instant(monkeypatch):
+    from nebo import cli_deploy
+
+    monkeypatch.setattr(cli_deploy.time, "sleep", lambda s: None)
+    monkeypatch.setattr(cli_deploy, "_probe_health", lambda url: True)
+
+
+def test_wait_restarts_a_paused_space(instant, capsys) -> None:
+    """Pushing files to a paused Space builds nothing and wakes nothing, so
+    waiting for it to come up would only ever time out."""
+    from nebo.cli_deploy import _wait_for_space_ready
+
+    api = _Runtime(["PAUSED", "PAUSED", "BUILDING", "RUNNING"])
+    _wait_for_space_ready(api, "owner/space", "https://owner-space.hf.space")
+    assert api.restarted == ["owner/space"]  # once, not on every poll
+    assert "paused" in capsys.readouterr().out.lower()
+
+
+def test_wait_leaves_a_running_space_alone(instant) -> None:
+    from nebo.cli_deploy import _wait_for_space_ready
+
+    api = _Runtime(["RUNNING", "BUILDING", "RUNNING"])
+    _wait_for_space_ready(api, "owner/space", "https://owner-space.hf.space")
+    assert api.restarted == []
+
+
+def test_wait_says_so_when_a_paused_space_cannot_be_restarted(instant) -> None:
+    from nebo.cli_deploy import _wait_for_space_ready
+
+    api = _Runtime(["PAUSED"], restart_error=PermissionError("403 Forbidden"))
+    with pytest.raises(RuntimeError) as excinfo:
+        _wait_for_space_ready(api, "owner/space", "https://owner-space.hf.space")
+    message = str(excinfo.value)
+    assert "paused" in message and "403 Forbidden" in message
+    assert "https://huggingface.co/spaces/owner/space" in message
